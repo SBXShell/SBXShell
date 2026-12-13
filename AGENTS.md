@@ -62,7 +62,7 @@ $env:GOFLAGS  = "-mod=mod"
 | File | Responsibility |
 | --- | --- |
 | `main.go` | CLI parse, orchestration, summary output, exit codes. Thin. |
-| `version.go` | Version resolution: `-X` tag → module version → `dev+<commit>` → `dev`. |
+| `version.go` | Version resolution: `-X` tag → VCS-derived module version (`0.1.0`, `+dirty`, pseudo-version) → `dev+<commit>` → `dev`. |
 | `license_text.go` | `//go:embed LICENSE.md` — the terms travel inside the binary (`-license`). |
 | `config.go` | Schema, defaults, CLI merge, validation, target safety guards. Pure Go. |
 | `cmdline.go` | `-args` tokenizer (CRT / `CommandLineToArgvW` quoting rules). |
@@ -354,7 +354,8 @@ What a release build does:
    It also runs it with `-license` and fails if the embedded terms are missing,
    so a broken `//go:embed` cannot ship a binary without its notice.
 3. Packages `sbxshell-<version>-windows-<arch>.zip` containing the exe,
-   `README.md`, `USAGE.md` and `LICENSE.md`, plus the bare `.exe`.
+   `README.md`, `USAGE.md`, `VERSIONING.md` and `LICENSE.md`, plus the bare
+   `.exe`.
 4. `publish` (ubuntu, `gh` CLI — no third-party release action) attaches both
    architectures and `SHA256SUMS.txt` with `--clobber`.
 
@@ -362,12 +363,24 @@ Rules:
 
 - **The version is never hardcoded; the git tag is the version.**
   `version.go` holds `var version string` with **no initializer** and resolves in
-  this order: `-X main.version` (what the release job passes) → the module
-  version → the VCS stamp Go records for a build inside a checkout
-  (`dev+<commit>`, `.dirty` when the tree is dirty) → `dev`. The initializer must
-  stay empty: a function call there would run after the linker patch and undo
-  `-X`. `main.version` is a link-time contract — keep the variable in package
-  `main` with that name even if files move. See `VERSIONING.md`.
+  this order:
+  1. `-X main.version` — what the release job passes;
+  2. the main module version the go command derives from VCS since Go 1.24:
+     `0.1.0` at a clean tagged commit, `0.1.0+dirty` with uncommitted changes,
+     a pseudo-version `0.1.1-0.20261213205228-50fc2120c5d5` past the tag,
+     `0.0.0-<timestamp>-<sha>` with no tag at all;
+  3. `dev+<commit>` (plus `.dirty`) from the VCS stamp, for the case where no
+     module version was derived, e.g. the module sits in a repository
+     subdirectory;
+  4. `dev` — `-buildvcs=false` and no `-X`.
+
+  The initializer must stay empty: a function call there would run after the
+  linker patch, overwrite it, and silently drop the tag. `main.version` is a
+  link-time contract — keep the variable in package `main` with that name even
+  if files move. **Never assert a literal version in CI:** the derived version
+  moves with every commit (`v0.1.0` plus one commit is already
+  `0.1.1-0.<timestamp>-<sha>`). Assert the shape, or match the tag in the
+  release job only. See `VERSIONING.md`.
 - Never reuse or move a published tag, and tag after the release commit. The
   release job's `-version` check is what catches a build that misreports itself.
 - Never hand-upload release binaries; the workflow is the only producer, so the
@@ -379,10 +392,13 @@ Rules:
 - The `stable` toolchain plus `check-latest` is intentional: the newest Go is
   used, and if `go.mod` ever requires something newer than stable,
   `GOTOOLCHAIN=auto` fetches it during the build.
-- This checkout is not a git repository on this machine yet. When it becomes
-  one the remote is `git@github.com:SBXShell/SBXShell.git` as `origin`
-  (equivalently `https://github.com/SBXShell/SBXShell.git`); `git init`, add the
-  remote and push before expecting either workflow to run.
+- The checkout is a git repository: `origin` is
+  `git@github.com:SBXShell/SBXShell.git` and `main` tracks `origin/main`. The
+  first release commit is tagged `v0.1.0`. GitHub blocks pushes that expose a
+  private account email (`GH007`), so the repo-local `user.email` is the noreply
+  address `8604063+DefinitlyEvil@users.noreply.github.com` (`user.name` stays
+  `DefinitlyEvil`); do not "fix" that back to a real address — the push will be
+  rejected. Never rewrite pushed history or move the tag just to tidy it up.
 
 ## Style
 

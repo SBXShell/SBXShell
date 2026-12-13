@@ -173,11 +173,13 @@ go build -o "$env:LOCALAPPDATA\Programs\sbxshell.exe" .
 
 Prebuilt binaries for **windows/amd64** and **windows/arm64** are attached to
 every GitHub release, together with a `SHA256SUMS.txt`. The version is never
-edited by hand: the git tag is the version. Release builds pass it in with
-`-X main.version`, and a local `go build` inside the checkout stamps itself with
-the commit instead (`sbxshell dev+4f2a9c1`, plus `.dirty` if the tree has
-uncommitted changes). See **[VERSIONING.md](VERSIONING.md)** for the resolution
-order and the release checklist.
+edited by hand: the git tag is the version. Since Go 1.24 the go command derives
+the main module's version from the tag and commit by itself, so a plain build on
+a clean, tagged commit reports `0.1.0`, uncommitted changes report
+`0.1.0+dirty`, and a commit past the tag reports a Go pseudo-version such as
+`0.1.1-0.20261213205228-50fc2120c5d5`. A release build pins the tag explicitly
+with `-ldflags -X main.version`. See **[VERSIONING.md](VERSIONING.md)** for the
+full resolution order and the release checklist.
 
 `sbxshell -help` prints the usage, `sbxshell -version` prints the version, and
 both print the version on their first line — `sbxshell -license` does the same

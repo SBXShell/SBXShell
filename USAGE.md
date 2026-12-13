@@ -65,9 +65,11 @@ usage: sbxshell [flags] [-- program-args...]
 ...
 ```
 
-The version is the git tag for a release build, and `dev+<commit>` (plus
-`.dirty` for an uncommitted tree) for a build straight out of a checkout — see
-[VERSIONING.md](VERSIONING.md).
+The version is the git tag for a build made at a tagged commit (`0.1.0`), gains
+a `+dirty` suffix when the tree has uncommitted changes (`0.1.0+dirty`), and
+turns into a Go pseudo-version when the build is past the tag
+(`0.1.1-0.20261213205228-50fc2120c5d5`). A release build pins the tag explicitly
+with `-ldflags -X`; see [VERSIONING.md](VERSIONING.md).
 
 The license is compiled into the binary, which is what makes `-license` work
 from a bare `.exe` — and is also how the MIT notice requirement is met for

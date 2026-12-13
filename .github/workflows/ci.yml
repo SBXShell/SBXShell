@@ -72,15 +72,22 @@ jobs:
           CGO_ENABLED: "0"
         run: |
           # No -X here: an ordinary build must identify itself from the checkout
-          # through version.go, i.e. "sbxshell dev+<commit>" (see VERSIONING.md).
+          # through version.go. At a tagged commit that is the tag itself; past
+          # the tag it is a Go pseudo-version; dirty trees get +dirty. Assert the
+          # shape, never a literal, because the derived version moves with every
+          # commit -- see VERSIONING.md.
           go build -trimpath -ldflags "-s -w" -o sbxshell.exe .
           if (-not (Test-Path sbxshell.exe)) { throw "build produced no binary" }
-          $got = (& ./sbxshell.exe -version 2>&1) -join "`n"
-          if ($got -notlike "sbxshell dev*") { throw "unexpected version string '$got'" }
-          # -help and -license must report it too, and exit 0 doing so.
-          foreach ($flag in @("-help", "-license")) {
-            $out = (& ./sbxshell.exe $flag 2>&1) -join "`n"
-            if (-not $out.StartsWith($got)) { throw "$flag does not start with the version line" }
+          # Only the amd64 leg can execute its own output on an amd64 runner;
+          # for arm64 the cross-build succeeding is the check.
+          if ('${{ matrix.arch }}' -eq 'amd64') {
+            $got = ((& ./sbxshell.exe -version 2>&1) -join "`n").Trim()
+            if ($got -notmatch '^sbxshell [0-9A-Za-z.+_-]+$') { throw "unexpected -version output '$got'" }
+            # -help and -license must report the same version, and exit 0 doing so.
+            foreach ($flag in @('-help', '-license')) {
+              $first = (((& ./sbxshell.exe $flag 2>&1) -join "`n") -split "`n")[0].Trim()
+              if ($first -ne $got) { throw "$flag starts with '$first', expected '$got'" }
+            }
           }
 
   # Privileged tests: they label real directories and create restricted

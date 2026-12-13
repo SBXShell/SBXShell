@@ -3,7 +3,7 @@
 `sbxshell` does not carry a hand-maintained version number. **The git tag is
 the version.** Nothing in the source tree, the README or the CI files needs to
 be edited when a release happens; you tag the commit and the build picks the
-number up.
+number up on its own.
 
 ## The tag format
 
@@ -17,25 +17,38 @@ While the tool is pre-1.0 (`v0.x.y`) the `MINOR` field is the breaking axis and
 
 ## Where the number comes from
 
-`version.go` resolves the version in this order, and prints the first hit:
+`version.go` resolves the version in this order and prints the first hit:
 
-| # | Source | Applies to | Example |
-| --- | --- | --- | --- |
-| 1 | `-ldflags "-X main.version=<tag>"` | release builds; the CI release job passes the tag here | `0.1.0` |
-| 2 | `debug.ReadBuildInfo().Main.Version` | `go install <module>@vX.Y.Z` | `1.2.3` |
-| 3 | the VCS stamp Go records for a build inside a checkout | any `go build` in the repo | `dev+4f2a9c1` |
-| 4 | nothing | a build outside git, or `-buildvcs=false` with no `-X` | `dev` |
+| # | Source | Example |
+| --- | --- | --- |
+| 1 | `-ldflags "-X main.version=<tag>"` — what the release job passes | `0.1.0` |
+| 2 | the main module version the go command derives from the tag | `0.1.0` |
+| 3 | … the same, with uncommitted changes | `0.1.0+dirty` |
+| 4 | … the same, on a commit *after* the tag | `0.1.1-0.20261213205228-50fc2120c5d5` |
+| 5 | … the same, with no tag in the repository at all | `0.0.0-20261213205228-50fc2120c5d5` |
+| 6 | the VCS stamp, when no module version was derived (module in a subdirectory, say) | `dev+50fc212` |
+| 7 | nothing: `-buildvcs=false` and no `-X` | `dev` |
 
-Source 3 is the "git fills it in" part: when the go command builds a module
-inside a git checkout it stamps `vcs.revision`, `vcs.time` and `vcs.modified`
-into the binary with no flags at all (`-buildvcs=auto`, the default). A `.dirty`
-suffix means the working tree had uncommitted changes, so a `dev+…` version is
-never mistaken for a release.
+Rows 2–5 are the "git fills it in" part and need **no build flags at all**.
+Since Go 1.24 the go command sets the main module's version in the binary from
+the VCS tag and/or commit, and appends `+dirty` when the working tree has
+uncommitted changes ([Go 1.24 release notes](https://go.dev/doc/go1.24), issue
+[golang/go#50603](https://github.com/golang/go/issues/50603)). So a plain
+`go build` on a clean, tagged commit already reports the tag, and rows 4–5 —
+[Go pseudo-versions](https://go.dev/ref/mod#pseudo-versions) — are what a commit
+past the tag or an untagged repository reports instead:
+
+- `0.1.1-0.20261213205228-50fc2120c5d5` sorts **after** `0.1.0` and before
+  `0.1.1` (the `-0.` marks it as a pre-release), so it can never be mistaken for
+  a published version;
+- the timestamp is UTC commit time and the tail is the commit hash, so the
+  version identifies the exact tree;
+- `.dirty`/`+dirty` never appears on a release build: CI builds a committed tag.
 
 `version` must stay a package-level `string` variable named `main.version` —
 `-X` can only patch that — and it must keep an **empty** initializer, because a
-function call in the initializer would run after the linker patch and overwrite
-it.
+function call in the initializer would run after the linker patch, overwrite it,
+and silently fall back to the derived version.
 
 ## Where the version shows up
 
@@ -73,17 +86,19 @@ draft to published builds and attaches the artifacts.
 ## Rules
 
 - **Never hardcode a version in the source.** `version.go` holds `var version
-  string` with no value; a literal there would silently win over nothing and
-  drift from the last tag.
+  string` with no value; a literal there would win over nothing and drift from
+  the last tag.
 - **Never reuse or move a published tag.** Users pin `v0.1.0`; re-pointing it
   makes two different binaries claim the same version. Cut `v0.1.1` instead.
 - **Tag after the release commit, not before.** The tag must point at the commit
   you intend to ship, and release notes are written against it.
-- **Do not delete `-buildvcs` from the local build.** Removing the VCS stamp only
-  loses information; the release job already passes `-buildvcs=false` together
-  with `-X`, so its output is unaffected.
+- **Do not assert a literal version in CI.** The derived version moves with
+  every commit: tag `v0.1.0`, then commit once, and the automatic version is
+  already `0.1.1-0.<timestamp>-<sha>`. `.github/workflows/ci.yml` therefore
+  checks the *shape* (`sbxshell <token>`) and that `-help`/`-license` start with
+  the same line; only the release job matches against the tag.
+- **Keep `-buildvcs` on for ordinary builds.** Removing the VCS stamp only
+  discards information; the release job passes `-buildvcs=false` together with
+  `-X`, so its output is unaffected.
 - **Pre-releases are tags too.** `v0.2.0-rc1` builds and reports `0.2.0-rc1`;
   there is no separate channel and no version arithmetic in the code.
-- The `-version` output stays a single line with no commit hash on release
-  builds, so scripts can compare it to a tag with `=`/`contains`. Local
-  development builds are the only ones that carry `dev+…`.
