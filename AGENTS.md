@@ -407,3 +407,8 @@ Rules:
 - No `panic` outside `main`; no global mutable state. `main` stays thin so the
   logic is testable.
 - Windows-only: platform-specific files use the `_windows.go` suffix.
+- **`.gitattributes` pins `eol=lf` for the whole tree, and must stay.** The
+  Windows CI runner checks out with `core.autocrlf=true` by default; without
+  that rule every `.go` file arrives with CRLF and `gofmt -l .` fails the
+  `verify` job on all of them. Binary assets are marked `binary` so they are
+  never touched.

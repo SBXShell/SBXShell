@@ -1,0 +1,13 @@
+# Keep the working tree LF on every platform.
+#
+# The Go toolchain, gofmt and the workflows assume LF. A Windows checkout with
+# the runner's global core.autocrlf=true would otherwise materialise CRLF and
+# "gofmt -l ." would flag every file, failing the verify job.
+* text=auto eol=lf
+
+# Binary assets and archive fixtures must never be line-ending mangled.
+*.png binary
+*.exe binary
+*.zip binary
+*.ico binary
+*.pfx binary
