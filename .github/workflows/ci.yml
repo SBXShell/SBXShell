@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: format, vet, unit tests
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          # Newest stable toolchain; if go.mod asks for something even newer,
+          # GOTOOLCHAIN=auto fetches it during the build.
+          go-version: stable
+          check-latest: true
+          cache: true
+
+      - name: gofmt
+        shell: pwsh
+        run: |
+          $out = gofmt -l .
+          if ($out) {
+            $out
+            throw "gofmt reports unformatted files; run gofmt -w ."
+          }
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go build
+        run: go build ./...
+
+      - name: unit tests
+        run: go test ./...
+
+  build:
+    name: cross-compile ${{ matrix.arch }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache: true
+
+      - name: go build (windows/${{ matrix.arch }})
+        shell: pwsh
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "0"
+        run: |
+          # No -X here: an ordinary build must identify itself from the checkout
+          # through version.go, i.e. "sbxshell dev+<commit>" (see VERSIONING.md).
+          go build -trimpath -ldflags "-s -w" -o sbxshell.exe .
+          if (-not (Test-Path sbxshell.exe)) { throw "build produced no binary" }
+          $got = (& ./sbxshell.exe -version 2>&1) -join "`n"
+          if ($got -notlike "sbxshell dev*") { throw "unexpected version string '$got'" }
+          # -help and -license must report it too, and exit 0 doing so.
+          foreach ($flag in @("-help", "-license")) {
+            $out = (& ./sbxshell.exe $flag 2>&1) -join "`n"
+            if (-not $out.StartsWith($got)) { throw "$flag does not start with the version line" }
+          }
+
+  # Privileged tests: they label real directories and create restricted
+  # processes. They need an elevated runner (GitHub's windows-latest is), so
+  # they run separately and failures here are real failures — see AGENTS.md.
+  e2e:
+    name: end-to-end (labels + allowlist)
+    runs-on: windows-latest
+    timeout-minutes: 20
+    env:
+      SBXSHELL_E2E: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache: true
+
+      - name: go test -run TestE2E
+        run: go test -run TestE2E -v .

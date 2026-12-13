@@ -1,0 +1,259 @@
+<p align="center">
+  <img src="assets/logo.png" alt="sbxshell — a shell prompt on the dial of a riveted safe door" width="128" height="128">
+</p>
+
+# sbxshell
+
+**Windows file-system sandbox without using a VM** — a good tool for AI agents
+and development environments.
+
+`sbxshell` runs a Windows program (normally a shell) under a restricted copy of
+your own token and confines its writes to the folders you name, with no
+hypervisor, container, driver or elevation. You keep full read access to the
+machine; anything that tries to write outside the granted folders gets
+`Access is denied` — including into *other* sandboxed folders.
+
+```powershell
+sbxshell -path "D:\work\scratch" -integrity low -label low -exec cmd.exe
+```
+
+## Why this shape
+
+A VM or container gives you a separate machine or filesystem view, and you pay
+for it in boot time, image size, RAM, and a second copy of the toolchain. Most
+of the time the thing you actually need to constrain is narrower: *this process
+must not write outside this folder.*
+
+`sbxshell` enforces exactly that, using mechanisms Windows already ships:
+
+- **No VM, no container, no driver.** Nothing to install, nothing to boot. The
+  sandbox is a process, created in milliseconds.
+- **No elevation and no admin rights.** The token is derived from your own, so
+  an ordinary user can use it.
+- **No CGo and one dependency** (`golang.org/x/sys/windows`); the binary is a
+  single `.exe`.
+- **Any program works.** `cmd.exe`, PowerShell, `node`, `msbuild`, a test
+  runner — anything that is a process.
+- **Read access is unmodified.** Compilers and tools keep working: only writes
+  are confined.
+- **Per-run and per-folder.** Grant three folders for one command, and the next
+  command gets a different set. Nothing is baked into an image.
+
+### For AI agents
+
+A coding agent needs to run commands, and you need those commands to stay inside
+the project directory — not because the model is malicious, but because a
+plausible-looking `rm -rf` or a misgenerated path should not reach the rest of
+your disk. `sbxshell` gives an agent a workspace it can freely write to, and
+turns every write outside it into an error the agent can see and correct:
+
+```powershell
+sbxshell -path "D:\repo\myproject" -path "$env:TEMP\agent-scratch" `
+         -integrity low -label low -exec pwsh.exe -args "-NoLogo"
+```
+
+Two agents, or two tasks, get two granted folders with two different capability
+identities, and neither can write to the other's.
+
+### For development environments
+
+Useful whenever you run something you do not fully trust with your disk: an
+installer, a `postinstall` script, a downloaded build tool, a generated
+makefile, a fuzzer. You do not have to prepare a container image or a VM; you
+point it at a scratch folder and run it.
+
+## How it works
+
+1. `OpenProcessToken` opens your process token, and `CreateRestrictedToken`
+   derives a restricted copy of it (`DISABLE_MAX_PRIVILEGE` by default).
+   Deriving from your own token is what lets an unelevated user call
+   `CreateProcessAsUser` without `SeAssignPrimaryTokenPrivilege`.
+2. If `-integrity` is `low` or `high`, `SetTokenInformation(TokenIntegrityLevel)`
+   writes that level into the derived token. This decides **what the child
+   process may write to** — and nothing else.
+3. If `-label` is set, each `-path` target gets that integrity label, written
+   with a no-write-up (`NW`) ACE. Directories get `(OI)(CI)` inheritance so
+   files created later stay writable. This decides **which objects are
+   writable** — and nothing else.
+4. With `-label low`, the token also becomes **write-restricted**
+   (`WRITE_RESTRICTED`) and carries one **capability SID** per granted path as a
+   *restricting* SID. Each granted path then gets three ACEs: an allow entry for
+   its capability SID (write, append, delete, delete-child), a `DENY
+   FILE_DELETE_CHILD` for `Everyone` on directories, and a non-inheritable
+   `DENY DELETE` for the capability SID on the granted root so the child cannot
+   delete its own grant.
+5. Children that already existed under a granted directory are stamped with the
+   same label and ACE, because inheritance only covers objects created later.
+6. The child is created with `CreateProcessAsUser` through
+   `exec.Cmd.SysProcAttr.Token`, is placed in a job object configured with
+   `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and inherits your console.
+7. Every label and every allow entry is read back and compared before the child
+   starts. If anything fails, the child is never launched.
+
+Windows enforces the rest. The access check runs twice: once against your normal
+groups, and — for write-class access only — once against the restricting SIDs.
+Reads therefore behave exactly as they do for you, while a write needs an allow
+entry that names one of the capability SIDs.
+
+## Two independent knobs
+
+`-integrity` is about the **process**; `-label` is about the **paths**. Neither
+implies the other.
+
+| `-integrity` | Child process | Effect |
+| --- | --- | --- |
+| `medium` (default) | your level, privileges stripped | No integrity change at all. |
+| `low` | Low (`S-1-16-4096`) | The child can only write to Low (or lower) *objects*. |
+| `high` | High (`S-1-16-12288`) | Normally fails for a normal user: raising a token needs `SeTcbPrivilege`. |
+
+| `-label` | Paths | Effect |
+| --- | --- | --- |
+| `none` (default) | untouched | Nothing is relabeled, nothing is at risk. |
+| `low` | Low (`S-1-16-4096`) | Low-integrity processes may write there, and the write allowlist is installed. |
+| `medium` | Medium (`S-1-16-8192`) | Restores the normal label and removes the allowlist — this is the undo. |
+| `high` | High (`S-1-16-12288`) | Needs `SeRelabelPrivilege`, so normally SYSTEM only. |
+
+Confinement therefore takes **both**: a Low child (so it cannot write upward)
+plus Low-labeled paths (so those are the only places it can write). The allowlist
+adds the third layer the label alone cannot give: *sideways* confinement.
+
+| Layer | Stops | Does not stop |
+| --- | --- | --- |
+| Low label on the paths | writing **up** to Medium/High objects | writing to any other Low object |
+| Capability allowlist | writing to **any** path you did not grant, Low or not | a path you did grant |
+| Restricted token | privileges the child would otherwise use | reads, network, registry |
+
+## The write allowlist
+
+A Low label alone confines writes *upward* only: every other Low object stays
+writable, so two "isolated" sandboxes could write into each other. Each granted
+path therefore gets a **capability SID**, and the child token carries it as a
+restricting SID. The identity is derived from the canonical path, so every
+spelling of a folder (`D:\A`, `d:\a\`, `\\?\D:\A`) lands on the same SID instead
+of stacking a second allow entry.
+
+| ACE | Scope | Purpose |
+| --- | --- | --- |
+| allow capability SID | `(OI)(CI)` | write/append/delete/delete-child, without `WRITE_DAC`/`WRITE_OWNER`, so the child cannot edit its way out |
+| `DENY Everyone FILE_DELETE_CHILD` | `(CI)` | stops the child from unlinking files it may not write |
+| `DENY <capability> DELETE` | root only | stops the child from deleting the folder that grants it |
+
+So two sandboxes are genuinely separate: a Low child holding folder A's
+capability SID cannot create, modify or delete anything in Low folder B, because
+B's DACL never names A's SID and B denies `FILE_DELETE_CHILD` to `Everyone`.
+
+Details — the SID cache and its fallback locations, `-recursive` repair, and how
+to undo all of this — are in **[USAGE.md](USAGE.md)**.
+
+## What this is not
+
+- **Not a security boundary against hostile code.** The child runs with your
+  identity and reads everything you can read. The label and the allowlist stop
+  accidental and naive writes, not a determined attacker: kernel or
+  broker-service bugs are out of scope, and code that can convince *you* to run
+  something else is not addressed at all. Treat it as a guardrail, not a jail.
+- **Not read-confidential.** Only writes take the restricting-SID pass, so a
+  sandboxed child can still read another sandbox's files. It cannot modify them.
+- **Not an elevation helper.** `-exec` runs as you; there is no "run as
+  administrator" path, and `high` is only for the SYSTEM case.
+- **Not a network or registry sandbox.** Integrity labels apply to securable
+  objects; a Low process is not stopped from using the network, and registry
+  keys are usually unlabeled, so they are not a barrier either.
+
+## Requirements and build
+
+Windows 10/11 (x64 or ARM64). Go 1.26 is needed only to build, and the only
+dependency is `golang.org/x/sys/windows`.
+
+```powershell
+git clone https://github.com/SBXShell/SBXShell.git
+cd SBXShell
+go build -o "$env:LOCALAPPDATA\Programs\sbxshell.exe" .
+```
+
+Prebuilt binaries for **windows/amd64** and **windows/arm64** are attached to
+every GitHub release, together with a `SHA256SUMS.txt`. The version is never
+edited by hand: the git tag is the version. Release builds pass it in with
+`-X main.version`, and a local `go build` inside the checkout stamps itself with
+the commit instead (`sbxshell dev+4f2a9c1`, plus `.dirty` if the tree has
+uncommitted changes). See **[VERSIONING.md](VERSIONING.md)** for the resolution
+order and the release checklist.
+
+`sbxshell -help` prints the usage, `sbxshell -version` prints the version, and
+both print the version on their first line — `sbxshell -license` does the same
+above the terms. All three print and exit `0` without touching the sandbox.
+
+Put the binary in a folder that is **not low-labeled**. An ordinary developer
+folder under your profile qualifies; a folder that some other sandbox has
+already relabeled Low does not, because Windows makes the process inherit the
+image's label. `sbxshell` detects that case and warns — see
+[USAGE.md](USAGE.md#the-executables-own-label).
+
+## Testing
+
+```powershell
+go test ./...          # unit tests, no special privileges needed
+```
+
+The end-to-end checks create scratch folders, label them, and run `cmd.exe`
+inside to prove that a write inside succeeds, a write outside is denied, a read
+still works, two sandboxes cannot write each other, and that `-integrity` alone
+really does not touch the filesystem. They need a normal (medium-integrity)
+token, because a sandboxed process cannot write labels:
+
+```powershell
+$env:SBXSHELL_E2E = "1"
+go test -run TestE2E -v .
+```
+
+## License
+
+`sbxshell` is **dual-licensed** — free under MIT for learners, non-profits and
+small operations, a paid commercial license for larger users:
+
+| You are | License |
+| --- | --- |
+| An individual using it **only to learn** — study, coursework, experimentation | MIT |
+| A **non-profit public organisation recognised by the government or by law** — registered charity, university, public research institute | MIT |
+| Any individual, business or organisation whose total annual revenue — **together with all affiliated companies** — is **US$1,000,000 or less** | MIT |
+| Anything larger, plus commercial arms of non-profits | Commercial license — inquire before use |
+
+Two exemptions, then one test. Both exemptions are use-specific: they do not
+spread to a for-profit arm, and affiliated companies are assessed as **one group**
+for the revenue test, so a small subsidiary of a large group is not covered.
+Handing a copy to someone else does not upgrade them either — a recipient is
+bound by the same rules ([LICENSE.md](LICENSE.md) §2, §3).
+
+The full terms, the exact definitions (learning-only use, recognised non-profits,
+revenue aggregation, affiliates, downstream recipients, change of control), and
+the contact for a commercial license are in **[LICENSE.md](LICENSE.md)**. They are
+also compiled into the binary: `sbxshell -license` prints them in full, which is
+how the notice requirement is satisfied when only the `.exe` is distributed. In
+short: the source is available for everyone to read, audit and learn from, but
+commercial use is granted by revenue rather than to the world.
+
+## See also
+
+- **[USAGE.md](USAGE.md)** — every flag, the config file, examples, the SID
+  cache, undo, and troubleshooting.
+- **[VERSIONING.md](VERSIONING.md)** — how the git tag becomes the version, and
+  how to cut a release.
+- **`AGENTS.md`** — the invariants and API notes this code follows.
+
+## Layout
+
+| File | Responsibility |
+| --- | --- |
+| `main.go` | CLI parsing, orchestration, exit codes, summary output. |
+| `version.go` | Resolves the version: git tag override, module version, `dev+<commit>`. |
+| `license_text.go` | Embeds `LICENSE.md` into the binary for `-license`. |
+| `config.go` | Schema, defaults, CLI merge, validation, target safety guards. |
+| `cmdline.go` | Command-line tokenizer for `-args`. |
+| `token.go` | Restricted token from the current process, allowlist SIDs, integrity level. |
+| `capability.go` | Capability SID derivation and path canonicalization. |
+| `acl.go` | DACL editing: the grant ACEs, verification, byte-precise revoke. |
+| `sidcache.go` | Path → SID map, fallback locations, atomic write. |
+| `integrity.go` | Targets, labels, the provisioner, private temp dir. |
+| `env.go` | Child environment block. |
+| `launch.go` | `CreateProcessAsUser` via `SysProcAttr.Token`, stdio modes. |
+| `job.go` | Kill-on-close job object for the child tree. |

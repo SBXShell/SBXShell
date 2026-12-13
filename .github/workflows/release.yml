@@ -1,0 +1,176 @@
+name: Release
+
+# Publishing a GitHub release (draft -> published also triggers) builds both
+# architectures and attaches the artifacts. workflow_dispatch re-runs the build
+# for an existing tag without touching the release notes.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to attach the binaries to
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  GOFLAGS: -mod=mod
+
+jobs:
+  verify:
+    name: verify before shipping
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache: true
+
+      - name: gofmt
+        shell: pwsh
+        run: |
+          $out = gofmt -l .
+          if ($out) {
+            $out
+            throw "gofmt reports unformatted files; run gofmt -w ."
+          }
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: unit tests
+        run: go test ./...
+
+  build:
+    name: build windows/${{ matrix.arch }}
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          check-latest: true
+          cache: true
+
+      - name: Resolve version from the tag
+        id: ver
+        shell: bash
+        run: |
+          tag="${{ github.event.release.tag_name || inputs.tag }}"
+          if [ -z "$tag" ]; then
+            echo "::error::no release tag available (workflow_dispatch needs the 'tag' input)"
+            exit 1
+          fi
+          # v1.2.3 and 1.2.3 both yield sbxshell 1.2.3.
+          version="${tag#v}"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "building sbxshell $version for windows/${{ matrix.arch }}"
+
+      - name: Build
+        shell: pwsh
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "0"
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          go build -trimpath -buildvcs=false `
+            -ldflags "-s -w -X main.version=$env:VERSION" `
+            -o dist/sbxshell.exe .
+          $size = (Get-Item dist/sbxshell.exe).Length
+          if ($size -eq 0) { throw "build produced an empty binary" }
+          # The -version output must agree with the tag; a broken ldflags
+          # pattern is silent otherwise.
+          $got = (& ./dist/sbxshell.exe -version 2>&1) -join "`n"
+          if ($got -notmatch [regex]::Escape($env:VERSION)) {
+            throw "binary reports '$got', expected version $env:VERSION"
+          }
+          # -license must still print the real terms: they are embedded at build
+          # time, and a broken //go:embed would otherwise ship silently. This is
+          # also the MIT notice requirement for a binary-only download.
+          $lic = (& ./dist/sbxshell.exe -license 2>&1) -join "`n"
+          foreach ($needle in @("Permission is hereby granted", "US$1,000,000")) {
+            if ($lic -notlike "*$needle*") {
+              throw "the built binary does not print the license ($needle missing)"
+            }
+          }
+
+      - name: Package
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          $arch = "${{ matrix.arch }}"
+          $zip = "dist/sbxshell-$env:VERSION-windows-$arch.zip"
+          Compress-Archive -Force `
+            -Path dist/sbxshell.exe, README.md, USAGE.md, VERSIONING.md, LICENSE.md `
+            -DestinationPath $zip
+          # Also ship the bare executable: handy for scripts that just want the
+          # .exe without unzipping.
+          Copy-Item dist/sbxshell.exe "dist/sbxshell-$env:VERSION-windows-$arch.exe"
+          Get-ChildItem dist | Select-Object Name, Length
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbxshell-windows-${{ matrix.arch }}
+          path: |
+            dist/sbxshell-*.zip
+            dist/sbxshell-*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: attach to release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download all matrix artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist/release
+          merge-multiple: true
+
+      - name: Checksums
+        run: |
+          cd dist/release
+          ls -l
+          sha256sum sbxshell-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Attach artifacts to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        run: |
+          if [ -z "$TAG" ]; then
+            echo "::error::no release tag; run this from a published release or pass the 'tag' input"
+            exit 1
+          fi
+          gh release view "$TAG" --repo "$REPO" --json tagName --jq '.tagName'
+          gh release upload "$TAG" dist/release/*.zip dist/release/*.exe dist/release/SHA256SUMS.txt \
+            --repo "$REPO" --clobber
+          gh release view "$TAG" --repo "$REPO" --json assets \
+            --jq '.assets[].name'

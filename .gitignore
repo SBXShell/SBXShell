@@ -1,0 +1,19 @@
+# build artifacts
+sbxshell.exe
+/sbxshell
+*.test
+
+# local release simulation (see .github/workflows/release.yml)
+/dist/
+
+# local build cache (kept in-repo because GOPATH may be read-only)
+/.gocache/
+
+# scratch trees used by end-to-end checks
+/.sbxtest/
+
+# editor noise
+/.idea/
+/.vscode/
+_probe*.exe
+.sbxshell-SIDCache.json
