@@ -534,7 +534,7 @@ func TestE2EInfoFlagsLeaveNoTrace(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("-license exit = %d, want 0\n%s", code, out)
 	}
-	for _, want := range []string{"sbxshell ", "Permission is hereby granted", "US$1,000,000", "licensing@example.com"} {
+	for _, want := range []string{"sbxshell ", "Permission is hereby granted", "US$1,000,000", "open a GitHub issue"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("-license output is missing %q", want)
 		}

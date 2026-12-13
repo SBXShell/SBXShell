@@ -29,7 +29,14 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
+      # A workflow_dispatch run is about an existing tag, so it has to build that
+      # tag's tree. Checkout defaults to the default branch, which would stamp
+      # main's code with an older tag's version and attach it to that release.
+      # For a release event the resolved ref is the tag itself, so this is the
+      # same tree checkout would have picked anyway.
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
 
       - uses: actions/setup-go@v5
         with:
@@ -62,7 +69,11 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     steps:
+      # Same tag as verify: the binaries must come from the tagged tree, never
+      # from main (see the note in the verify job).
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
 
       - uses: actions/setup-go@v5
         with:

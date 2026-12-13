@@ -398,6 +398,23 @@ Rules:
   pattern out of a string that contains `$` followed by a digit.
 - Never hand-upload release binaries; the workflow is the only producer, so the
   published checksums correspond to what CI actually built.
+- **A stale needle in the workflow is not the only way to ship an empty
+  release.** The build job gates `publish`, so anything that makes `build` or
+  `verify` red — including a unit test that pins text someone just edited —
+  leaves the release with zero assets, and the run looks "green enough" until
+  someone opens the release page. When `LICENSE.md` changes, the embedded-terms
+  needles in `main_test.go` and `e2e_windows_test.go` change with it, in the same
+  commit. v0.1.0 shipped with no assets twice over: first the PowerShell needle,
+  then `licensing@example.com` pinned in two tests after the license moved to a
+  public issue template.
+- **"Re-run all jobs" cannot repair a broken release run.** It replays the
+  workflow file *from that run*, YAML bugs included, so it fails identically.
+  Re-attach with `gh workflow run release.yml -f tag=vX.Y.Z` (or Actions →
+  Release → Run workflow) once the fixed workflow is on the default branch —
+  `workflow_dispatch` always executes the default branch's copy, which is why the
+  fix has to be pushed first, and why the run must check out that tag
+  (`ref: ${{ github.event.release.tag_name || inputs.tag }}`) or it would build
+  `main` and stamp it with the old tag's version.
 - If the `e2e` job starts failing for environmental reasons on a new runner
   image, fix the environment assumption (or the test) — do not delete the job.
   An e2e suite that never runs proves nothing, and the whole tool is about what

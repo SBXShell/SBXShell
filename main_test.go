@@ -400,13 +400,20 @@ func TestRealMainInfoFlagsShortCircuit(t *testing.T) {
 
 // TestLicenseTextIsEmbedded guards the //go:embed: the binary must carry the
 // terms it is distributed under, not look them up at run time.
+//
+// The needles are the substance of the terms, not incidental wording: the MIT
+// grant, the warranty disclaimer, the revenue threshold, and the route by which
+// an Excluded Entity asks for a commercial license. That route has already moved
+// once (an email address became a public issue template), so assert on the
+// intake it describes rather than on an address that will drift again.
 func TestLicenseTextIsEmbedded(t *testing.T) {
 	for _, want := range []string{
 		"MIT License",
 		"Permission is hereby granted, free of charge",
 		"THE SOFTWARE IS PROVIDED \"AS IS\"",
-		"licensing@example.com",
 		"US$1,000,000",
+		"open a GitHub issue",
+		"issues/new?template=commercial-licensing.yml",
 	} {
 		if !strings.Contains(licenseText, want) {
 			t.Errorf("embedded license is missing %q", want)
