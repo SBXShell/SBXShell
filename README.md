@@ -62,6 +62,40 @@ installer, a `postinstall` script, a downloaded build tool, a generated
 makefile, a fuzzer. You do not have to prepare a container image or a VM; you
 point it at a scratch folder and run it.
 
+### For a restricted remote shell
+
+Windows OpenSSH has no `ChrootDirectory`, and `ForceCommand` on its own only
+picks which command runs — it confines nothing. Put `sbxshell` there and every
+session gets a shell that can write in one folder and nowhere else, while
+`ForceCommand` keeps ignoring whatever command the client asked for:
+
+```text
+Match User guest
+    ForceCommand C:/ProgramData/sbxshell/sbxshell.exe -path D:/srv/guest -integrity low -label low -exec C:/Windows/System32/cmd.exe
+```
+
+Three things make it work in practice:
+
+- **Win32-OpenSSH runs a force command through `cmd.exe /c`**, so keep the line
+  free of spaces and inner quoting; a space-free install path is the easy way.
+- **Label the folder once, as an administrator.** The account still needs write
+  access of its own — pass 1 of the access check uses its normal rights — but
+  *granting* the capability ACE and *writing* the label both need write-owner
+  rights on the object. Provision it once and every later session finds it
+  already labelled.
+- **Give it a standard user account, not an administrator.** An SSH session is
+  never elevated, but a standard account makes the account's own rights the
+  outer bound, and the sandbox narrows them further to the granted folder.
+
+Disconnecting kills the tree: the child lives in a
+`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` job object, so no `^C` and no dropped
+connection leaves a process behind.
+
+It is not a chroot. Reads are not confined, so the account still reads whatever
+its rights allow — what it cannot do is write outside that folder. And if the
+same account also needs SFTP, give it a separate one: `ForceCommand` applies to
+the whole session, subsystem requests included.
+
 ## How it works
 
 1. `OpenProcessToken` opens your process token, and `CreateRestrictedToken`
@@ -218,7 +252,7 @@ small operations, a paid commercial license for larger users:
 | An individual using it **only to learn** — study, coursework, experimentation | MIT |
 | A **non-profit public organisation recognised by the government or by law** — registered charity, university, public research institute | MIT |
 | Any individual, business or organisation whose total annual revenue — **together with all affiliated companies** — is **US$1,000,000 or less** | MIT |
-| Anything larger, plus commercial arms of non-profits | Commercial license — inquire before use |
+| Anything larger, plus commercial arms of non-profits | Commercial license — request it before use |
 
 Two exemptions, then one test. Both exemptions are use-specific: they do not
 spread to a for-profit arm, and affiliated companies are assessed as **one group**
@@ -228,11 +262,13 @@ bound by the same rules ([LICENSE.md](LICENSE.md) §2, §3).
 
 The full terms, the exact definitions (learning-only use, recognised non-profits,
 revenue aggregation, affiliates, downstream recipients, change of control), and
-the contact for a commercial license are in **[LICENSE.md](LICENSE.md)**. They are
-also compiled into the binary: `sbxshell -license` prints them in full, which is
-how the notice requirement is satisfied when only the `.exe` is distributed. In
-short: the source is available for everyone to read, audit and learn from, but
-commercial use is granted by revenue rather than to the world.
+how to request a commercial license are in **[LICENSE.md](LICENSE.md)** — the
+request goes through
+[the Commercial licensing issue template](https://github.com/SBXShell/SBXShell/issues/new?template=commercial-licensing.yml).
+The terms are also compiled into the binary: `sbxshell -license` prints them in
+full, which is how the notice requirement is satisfied when only the `.exe` is
+distributed. In short: the source is available for everyone to read, audit and
+learn from, but commercial use is granted by revenue rather than to the world.
 
 ## See also
 

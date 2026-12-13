@@ -1,7 +1,7 @@
 <!--
   TODO before publishing: replace the copyright holder below with your legal
-  name or registered company, and replace licensing@example.com with a real
-  address that you monitor. Once filled in, drop this comment.
+  name or registered company, if you want the license held by a named entity
+  rather than by the project collectively. Once decided, drop this comment.
 -->
 
 # sbxshell License
@@ -205,9 +205,17 @@ from a licensee rather than from the copyright holder** (§3).
 
 If you are an Excluded Entity and want to use the Software, you must request a
 Commercial License **before** using it in production, distributing it, or
-offering it as part of a service. To inquire, contact:
+offering it as part of a service.
 
-> **licensing@example.com**
+**How to ask: open a GitHub issue** in <https://github.com/SBXShell/SBXShell/issues>,
+using the [Commercial licensing template](https://github.com/SBXShell/SBXShell/issues/new?template=commercial-licensing.yml).
+The issue is the intake record — it starts the conversation, and nothing more.
+
+That issue is **public**. Do not put confidential material in it: no exact
+revenue figures, no customer or contract details, no security disclosures. Say
+who you are, what you want to use the Software for, and that you need a private
+channel for the rest; one will be arranged in the thread before anything
+sensitive changes hands.
 
 Include:
 
@@ -225,11 +233,11 @@ Include:
   hosted service, bundling it inside another product, or resale;
 - roughly how many users, machines, or deployments are involved.
 
-An inquiry, a quote, an email reply, or an issue comment is **not** a grant.
-Rights exist only once a Commercial License is signed by the copyright holder.
-If you need to evaluate the Software before negotiating, ask for an evaluation
-grant in the same message; it is normally given in writing, for a limited time
-and for non-production use.
+An inquiry, a quotation, or a reply on the issue is **not** a grant. Rights exist
+only once a Commercial License is signed by the copyright holder. If you need to
+evaluate the Software before negotiating, ask for an evaluation grant in the same
+issue; it is normally given in writing, for a limited time and for non-production
+use.
 
 Using the Software without a license as an Excluded Entity is a breach of
 copyright, and it terminates whatever rights you might otherwise claim.

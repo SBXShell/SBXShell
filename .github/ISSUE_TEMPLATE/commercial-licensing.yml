@@ -1,0 +1,90 @@
+name: Commercial licensing
+description: Ask for a commercial license. Required for Excluded Entities under LICENSE.md §4 before any production use.
+title: "[commercial licensing] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please read this first.
+
+        - **This issue is public.** Anything you type here is visible to everyone, forever.
+          Do not post exact revenue figures, customer names, contract terms or anything
+          else confidential.
+        - **A submitted issue, a quotation and a reply are not a license.** Rights exist
+          only once a commercial license is signed by the copyright holder
+          ([LICENSE.md §4](https://github.com/SBXShell/SBXShell/blob/main/LICENSE.md)).
+        - **You may not need this.** Individuals using sbxshell only to learn, recognised
+          non-profit public organisations, and anyone whose revenue with all affiliates is
+          US$1,000,000 or less are already covered by MIT. Do not file this issue to ask
+          whether MIT applies — read [the License page](https://sbxshell.github.io/license/).
+          File it when you know you are above the threshold or outside the exemptions.
+
+  - type: input
+    id: entity
+    attributes:
+      label: Legal entity and jurisdiction
+      description: The registered name of the company that would be the licensee, and where it is registered.
+      placeholder: Acme Systems Ltd, England and Wales
+    validations:
+      required: true
+
+  - type: dropdown
+    id: revenue
+    attributes:
+      label: Revenue band for the group
+      description: Total annual revenue for the most recently completed fiscal year, combined across the entity and all of its affiliates. Pick "prefer to discuss privately" if you would rather not say publicly — that is a normal answer.
+      options:
+        - US$1,000,000 or less (MIT already applies)
+        - US$1M to US$10M
+        - US$10M to US$100M
+        - Over US$100M
+        - Prefer to discuss privately
+    validations:
+      required: true
+
+  - type: textarea
+    id: usage
+    attributes:
+      label: Intended use
+      description: How the Software would be used. Internal tooling, a product you distribute, a hosted service, bundling inside another product, or resale.
+      placeholder: |
+        Internal build agents only — no distribution.
+        Commands run under a restricted token on ~40 machines.
+    validations:
+      required: true
+
+  - type: textarea
+    id: group
+    attributes:
+      label: Group structure
+      description: |
+        Which entities would use, host, distribute or bundle it, and how they relate to each other.
+        Affiliates are assessed as one group (LICENSE.md §5), so a parent, a subsidiary or a
+        sister company that touches it belongs here. Keep it at the shape of the group — no
+        financial detail.
+      placeholder: |
+        Acme Systems Ltd owns Acme Labs GmbH (100%).
+        Acme Labs would host it; Acme Systems would not use it directly.
+    validations:
+      required: true
+
+  - type: textarea
+    id: downstream
+    attributes:
+      label: Downstream recipients
+      description: If you would redistribute, embed or pass on the Software, list who receives it. Leave empty if the use is internal only.
+      placeholder: Customers of our on-premises appliance, under our own EULA.
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: confirmations
+    attributes:
+      label: Confirmations
+      options:
+        - label: I understand that this issue is public and that I have not posted confidential information in it.
+          required: true
+        - label: I understand that filing this issue does not grant a license, and that use before a signed license is unlicensed use.
+          required: true
+        - label: I am asking for a private channel to discuss the details that cannot be posted publicly.
+          required: false
