@@ -6,6 +6,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -350,7 +351,7 @@ func (w *tempWorkspace) cleanup() {
 	}
 	if w.SID != nil {
 		if _, err := applyObjectEdit(objectEdit{
-			Path: w.Dir, IsDir: true, Revoke: w.SID, Label: IntegrityMedium,
+			Path: w.Dir, IsDir: true, Revoke: w.SID, Label: tempRestoreLabel(processRunsBelowMedium()),
 		}); err != nil {
 			// A leftover Low directory with a capability ACE is harmless once the
 			// SID is no longer minted; report it and keep going.
@@ -372,20 +373,81 @@ func newTempWorkspace(cfg *Config) (*tempWorkspace, error) {
 		return nil, nil
 	}
 	ws := &tempWorkspace{}
+	below := processRunsBelowMedium()
 	if cfg.Temp.Dir != "" {
 		if err := os.MkdirAll(cfg.Temp.Dir, 0o755); err != nil {
-			return nil, fmt.Errorf("create temp dir %s: %w", cfg.Temp.Dir, err)
+			return nil, fmt.Errorf("create temp dir %s: %w%s", cfg.Temp.Dir, err, controlHint(err))
 		}
 		ws.Dir = cfg.Temp.Dir
 		return ws, nil
 	}
-	dir, err := os.MkdirTemp("", "sbxshell-")
-	if err != nil {
-		return nil, fmt.Errorf("create temp dir: %w", err)
+	var failures []string
+	for _, base := range tempDirCandidates(below) {
+		dir, err := os.MkdirTemp(base, "sbxshell-")
+		if err == nil {
+			ws.Dir = dir
+			ws.generated = true
+			return ws, nil
+		}
+		failures = append(failures, fmt.Sprintf("%s: %v", base, err))
 	}
-	ws.Dir = dir
-	ws.generated = true
-	return ws, nil
+	return nil, fmt.Errorf("create temp dir: %s%s", strings.Join(failures, "; "), tempDirHint(below))
+}
+
+// tempDirCandidates lists the base directories to try, in order, for the
+// generated private temp directory.
+//
+// %TEMP% is the normal answer; %LOCALAPPDATA%\Temp is its frequent twin and the
+// dedupe skips it when both name the same path. The executable's own directory is
+// the fallback that matters when this process runs at Low integrity: the loader
+// copied the image's label onto the process, no-write-up then refuses to create
+// anything inside a Medium-integrity %TEMP%, and the folder the binary sits in is
+// at least a Low location, so a Low process may still be able to write there.
+func tempDirCandidates(belowMedium bool) []string {
+	seen := make(map[string]bool, 4)
+	out := make([]string, 0, 3)
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		p = filepath.Clean(p)
+		key := strings.ToLower(p)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, p)
+	}
+	add(os.TempDir())
+	if local := os.Getenv("LOCALAPPDATA"); local != "" {
+		add(filepath.Join(local, "Temp"))
+	}
+	if belowMedium {
+		if exe, err := os.Executable(); err == nil {
+			add(filepath.Dir(exe))
+		}
+	}
+	return out
+}
+
+// tempDirHint says what to do when every candidate base directory was refused.
+func tempDirHint(belowMedium bool) string {
+	if belowMedium {
+		return " (this process runs at low integrity because the sbxshell.exe image is low-labeled, so no-write-up blocks creating a folder in any medium-integrity directory; pass -temp with a folder it can write, or run sbxshell.exe from a folder that is not low-labeled)"
+	}
+	return " (pass -temp <dir> to choose another location)"
+}
+
+// tempRestoreLabel is the label cleanup leaves on the temp directory. Raising a
+// label to Medium is already impossible for a Low process (no-write-up), so such
+// a process restores its own level instead of failing a best-effort cleanup with
+// a confusing error. A generated directory is deleted right afterwards anyway;
+// an explicit -temp directory is what this actually keeps tidy.
+func tempRestoreLabel(belowMedium bool) Integrity {
+	if belowMedium {
+		return IntegrityLow
+	}
+	return IntegrityMedium
 }
 
 // capabilitySIDs derives the temp directory's own write identity so the token

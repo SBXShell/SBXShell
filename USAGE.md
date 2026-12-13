@@ -275,6 +275,20 @@ folder that is not low-labeled. Relabeling the file afterwards also needs
 write-owner rights on it, which is exactly what a foreign sandbox's ACL usually
 withholds — and `sbxshell` refuses to relabel a path it cannot verify.
 
+### `create temp dir ... Access is denied`
+
+The child gets a private `TEMP`/`TMP`. `sbxshell` tries `%TEMP%` first, then
+`%LOCALAPPDATA%\Temp`, and — when the process itself runs below Medium — the
+folder the executable sits in, which is the one Low location such a process may
+still be able to write. Whichever candidate works is used; if all of them are
+refused, the error lists each attempt and says why.
+
+On a Low process the cause is the section above: no-write-up refuses to create a
+folder inside a Medium-integrity `%TEMP%`, whatever the DACL says. Either run
+`sbxshell.exe` from a folder that is not low-labeled, or pass `-temp` with a
+folder that process can write (a Low one). `-dry-run` needs no temp directory,
+so it still works there.
+
 ### `Access is denied` while labeling a path
 
 Changing a label or a DACL needs write-owner (full control) rights on that

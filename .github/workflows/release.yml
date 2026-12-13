@@ -99,19 +99,30 @@ jobs:
             -o dist/sbxshell.exe .
           $size = (Get-Item dist/sbxshell.exe).Length
           if ($size -eq 0) { throw "build produced an empty binary" }
-          # The -version output must agree with the tag; a broken ldflags
-          # pattern is silent otherwise.
-          $got = (& ./dist/sbxshell.exe -version 2>&1) -join "`n"
-          if ($got -notmatch [regex]::Escape($env:VERSION)) {
-            throw "binary reports '$got', expected version $env:VERSION"
-          }
-          # -license must still print the real terms: they are embedded at build
-          # time, and a broken //go:embed would otherwise ship silently. This is
-          # also the MIT notice requirement for a binary-only download.
-          $lic = (& ./dist/sbxshell.exe -license 2>&1) -join "`n"
-          foreach ($needle in @("Permission is hereby granted", "US$1,000,000")) {
-            if ($lic -notlike "*$needle*") {
-              throw "the built binary does not print the license ($needle missing)"
+          # Only an amd64 runner can execute its own output; for the arm64 leg the
+          # cross-build succeeding is the check (running it here would fail with
+          # "not a valid Win32 application").
+          if ("${{ matrix.arch }}" -ne "amd64") {
+            Write-Host "arm64 cross-build only; skipping the runtime checks"
+          } else {
+            # The -version output must agree with the tag; a broken ldflags
+            # pattern is silent otherwise.
+            $got = (& ./dist/sbxshell.exe -version 2>&1) -join "`n"
+            if (-not $got.Contains($env:VERSION)) {
+              throw "binary reports '$got', expected version $env:VERSION"
+            }
+            # -license must still print the real terms: they are embedded at build
+            # time, and a broken //go:embed would otherwise ship silently. This is
+            # also the MIT notice requirement for a binary-only download.
+            #
+            # Single quotes are load-bearing: in a double-quoted string PowerShell
+            # expands $1 out of "US$1,000,000" and the needle silently becomes
+            # "US,000,000", which no longer matches the terms.
+            $lic = (& ./dist/sbxshell.exe -license 2>&1) -join "`n"
+            foreach ($needle in @('Permission is hereby granted', 'US$1,000,000')) {
+              if (-not $lic.Contains($needle)) {
+                throw "the built binary does not print the license (missing '$needle')"
+              }
             }
           }
 

@@ -136,7 +136,11 @@ shows up in a clone and on GitHub without any CDN.
    level.** The child has to be able to write there, so when the process level
    is the one that changes, the temp dir is labeled to match it. Never label it
    with the `-label` value: with `-integrity medium -label low` that would hand
-   a Medium child a Low temp dir and break every Windows tool.
+   a Medium child a Low temp dir and break every Windows tool. Creation tries
+   `%TEMP%`, then `%LOCALAPPDATA%\Temp`, then — only when this process runs
+   below Medium — the executable's own folder, because that is the Low place the
+   image's label came from. An explicit `-temp` is used as given and never
+   swapped for a candidate.
 10. **The allowlist identity comes from the canonical path, once.** Derive it
     from `GetFinalPathNameByHandle` output folded to lower case, remember it in
     the SID cache, and never key on the spelling the user typed (`D:\A`,
@@ -383,6 +387,15 @@ Rules:
   release job only. See `VERSIONING.md`.
 - Never reuse or move a published tag, and tag after the release commit. The
   release job's `-version` check is what catches a build that misreports itself.
+- **The release build's runtime checks only run on the amd64 leg.** An arm64
+  cross-build cannot execute on the amd64 runner (`not a valid Win32
+  application`), so running it there fails the job for the wrong reason.
+- **PowerShell needle literals are a trap, and it has already burned a
+  release.** `"US$1,000,000"` in a double-quoted string expands `$1` to nothing,
+  so the needle silently becomes `US,000,000` and `-like`/`-match` never finds
+  the term — the release job failed on that, with the built binary being
+  perfectly fine. Use single-quoted needles plus `.Contains()`; never build a
+  pattern out of a string that contains `$` followed by a digit.
 - Never hand-upload release binaries; the workflow is the only producer, so the
   published checksums correspond to what CI actually built.
 - If the `e2e` job starts failing for environmental reasons on a new runner
