@@ -507,6 +507,94 @@ func TestE2ECapabilityIdentityIsStable(t *testing.T) {
 	}
 }
 
+// TestE2ERestoreFromSIDCache is the bulk undo: one -restore call cleans every
+// grant recorded in a cache file, children included, and empties the cache.
+func TestE2ERestoreFromSIDCache(t *testing.T) {
+	e2eGuard(t)
+	exe := buildSbxshell(t)
+	box := filepath.Join(t.TempDir(), "box")
+	sub := filepath.Join(box, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(sub, "keep.txt")
+	if err := os.WriteFile(keep, []byte("keep"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cachePath := filepath.Join(t.TempDir(), "SIDCache.json")
+
+	if res := runSbx(t, exe, "-path", box, "-sidcache", cachePath,
+		"-integrity", "low", "-label", "low", "-exec", "cmd.exe", "-args", "/c exit 0"); res.code != 0 {
+		t.Fatalf("provisioning failed (exit %d):\n%s", res.code, res.output)
+	}
+	raw, err := os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("cache file: %v", err)
+	}
+	var cacheFile sidCacheFile
+	if err := json.Unmarshal(raw, &cacheFile); err != nil {
+		t.Fatalf("cache is not valid JSON: %v", err)
+	}
+	if len(cacheFile.SIDs) != 1 {
+		t.Fatalf("cache holds %d entries, want 1:\n%s", len(cacheFile.SIDs), raw)
+	}
+	var sidStr string
+	for _, sddl := range cacheFile.SIDs {
+		sidStr = sddl
+	}
+	sid, err := windows.StringToSid(sidStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// -restore is a standalone action: no -path, -exec or config file.
+	res := runSbx(t, exe, "-restore", cachePath)
+	if res.code != 0 {
+		t.Fatalf("-restore failed (exit %d):\n%s", res.code, res.output)
+	}
+
+	for _, target := range []Target{
+		{Path: box, IsDir: true},
+		{Path: sub, IsDir: true},
+		{Path: keep, IsDir: false},
+	} {
+		info, err := readLabel(target.Path)
+		if err != nil {
+			t.Fatalf("readLabel(%s): %v", target.Path, err)
+		}
+		if info.SID != IntegrityMedium.sid() {
+			t.Fatalf("%s label = %q, want %q", target.Path, orNone(info.SID), IntegrityMedium.sid())
+		}
+		dacl, err := readDACL(target.Path)
+		if err != nil {
+			t.Fatalf("readDACL(%s): %v", target.Path, err)
+		}
+		if grantPresent(dacl, sid) {
+			t.Fatalf("%s still carries the capability ACE", target.Path)
+		}
+		if worldDenyPresent(dacl) {
+			t.Fatalf("%s still carries the Everyone delete-child deny", target.Path)
+		}
+	}
+
+	raw, err = os.ReadFile(cachePath)
+	if err != nil {
+		t.Fatalf("cache file after restore: %v", err)
+	}
+	cacheFile = sidCacheFile{}
+	if err := json.Unmarshal(raw, &cacheFile); err != nil {
+		t.Fatalf("cache is not valid JSON after restore: %v", err)
+	}
+	if len(cacheFile.SIDs) != 0 {
+		t.Fatalf("cache still holds %d entries after restore:\n%s", len(cacheFile.SIDs), raw)
+	}
+
+	// Running it again on the now-empty cache is a harmless no-op.
+	if res := runSbx(t, exe, "-restore", cachePath); res.code != 0 {
+		t.Fatalf("second -restore failed (exit %d):\n%s", res.code, res.output)
+	}
+}
+
 // TestE2EInfoFlagsLeaveNoTrace runs the printing flags on the real binary and
 // then checks the working directory: exit 0, the expected text, and not one file
 // created. That last part is the contract — "print and quit without executing

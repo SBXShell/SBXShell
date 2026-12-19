@@ -46,7 +46,12 @@ func printUsage(fs *flag.FlagSet, w io.Writer) {
 	fmt.Fprint(w, "  sbxshell -config config.json -exec cmd.exe\n")
 	fmt.Fprint(w, `  sbxshell -path "D:\some path\123" -exec cmd.exe`+"\n")
 	fmt.Fprint(w, `  sbxshell -path "D:\work" -integrity low -label low -exec cmd.exe`+"\n")
-	fmt.Fprint(w, `  sbxshell -path "D:\work" -label medium -exec cmd.exe  # undo a low label`+"\n\n")
+	fmt.Fprint(w, `  sbxshell -path "D:\work" -label medium -exec cmd.exe  # undo a low label`+"\n")
+	fmt.Fprint(w, `  sbxshell -restore "C:\ProgramData\sbxshell\SIDCache.json"  # undo every cached grant`+"\n\n")
+	fmt.Fprint(w, "-restore reads a SID cache JSON file, removes each recorded capability SID\n")
+	fmt.Fprint(w, "from the related path and its existing children (restoring the Medium\n")
+	fmt.Fprint(w, "label), and drops the cleaned entries from that file. It is a standalone\n")
+	fmt.Fprint(w, "action: no -exec, -path or config file is needed.\n\n")
 	fmt.Fprint(w, "sbxshell -help prints this text, sbxshell -license prints the full license,\n")
 	fmt.Fprint(w, "sbxshell -version prints the version. None of them touches the sandbox.\n\n")
 	fmt.Fprint(w, "flags:\n")
@@ -71,6 +76,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		labelFlag     string
 		sidCacheFlag  string
 		tempFlag      string
+		restoreFlag   string
 		recursive     bool
 		dryRun        bool
 		verbose       bool
@@ -89,6 +95,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&labelFlag, "label", "", "integrity label for the sandbox paths: none, medium, low or high")
 	fs.StringVar(&sidCacheFlag, "sidcache", "", "JSON file mapping paths to capability SIDs (default: %ProgramData%\\sbxshell\\SIDCache.json)")
 	fs.StringVar(&tempFlag, "temp", "", "temp directory handed to the child")
+	fs.StringVar(&restoreFlag, "restore", "", "remove the grants recorded in a SID cache JSON file, then drop its entries")
 	fs.BoolVar(&recursive, "recursive", false, "re-walk the existing children of each directory path")
 	fs.BoolVar(&dryRun, "dry-run", false, "print the plan without relabeling or launching")
 	fs.BoolVar(&verbose, "verbose", false, "verbose output")
@@ -124,11 +131,30 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	}
 
 	argsSet := false
+	restoreSet := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "args" {
+		switch f.Name {
+		case "args":
 			argsSet = true
+		case "restore":
+			restoreSet = true
 		}
 	})
+
+	// -restore is its own action, like the information flags: it needs no
+	// command, path or config file, and it never launches a child.
+	if restoreSet {
+		if restoreFlag == "" {
+			fmt.Fprintln(stderr, "sbxshell: -restore needs a JSON file path")
+			return 2
+		}
+		logf := func(format string, a ...any) { fmt.Fprintf(stderr, format+"\n", a...) }
+		if err := runRestore(restoreFlag, logf); err != nil {
+			fmt.Fprintf(stderr, "sbxshell: %v\n", err)
+			return 1
+		}
+		return 0
+	}
 
 	cfg, err := buildConfig(configPath, overrides{
 		paths:     pathFlags,

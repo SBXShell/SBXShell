@@ -71,6 +71,7 @@ $env:GOFLAGS  = "-mod=mod"
 | `capability.go` | Capability SID derivation, path canonicalization, temp identity. |
 | `acl.go` | DACL editing: the three grant ACEs, byte-precise revoke, ACE inspection. |
 | `sidcache.go` | Path → SID map, candidate locations, atomic write, Medium protection. |
+| `restore.go` | `-restore` subaction: revoke every grant in a SID cache (walking descendants) and drop the cleaned entries. |
 | `env.go` | Child environment block. |
 | `launch.go` | `CreateProcessAsUser` via `SysProcAttr.Token`, stdio modes, Ctrl+C. |
 | `job.go` | Kill-on-close job object so no sandboxed process outlives `sbxshell`. |

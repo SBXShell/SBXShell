@@ -177,7 +177,8 @@ capability SID cannot create, modify or delete anything in Low folder B, because
 B's DACL never names A's SID and B denies `FILE_DELETE_CHILD` to `Everyone`.
 
 Details — the SID cache and its fallback locations, `-recursive` repair, and how
-to undo all of this — are in **[USAGE.md](USAGE.md)**.
+to undo all of this (including `-restore <cache.json>`, a bulk undo driven by a
+SID cache file) — are in **[USAGE.md](USAGE.md)**.
 
 ## What this is not
 
@@ -291,6 +292,7 @@ learn from, but commercial use is granted by revenue rather than to the world.
 | `capability.go` | Capability SID derivation and path canonicalization. |
 | `acl.go` | DACL editing: the grant ACEs, verification, byte-precise revoke. |
 | `sidcache.go` | Path → SID map, fallback locations, atomic write. |
+| `restore.go` | The `-restore` subaction: revoke every grant in a SID cache and drop the cleaned entries. |
 | `integrity.go` | Targets, labels, the provisioner, private temp dir. |
 | `env.go` | Child environment block. |
 | `launch.go` | `CreateProcessAsUser` via `SysProcAttr.Token`, stdio modes. |

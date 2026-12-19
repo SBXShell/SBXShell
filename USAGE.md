@@ -36,6 +36,7 @@ If the child tries to write outside the granted folders it gets
 | `-temp <dir>` | Use this directory as the child's `TEMP`/`TMP` instead of a generated one. A directory you name is reused and never deleted. |
 | `-recursive` | Re-walk the existing children of each directory path, even when the root already looks provisioned. This is the repair mode. |
 | `-sidcache <file>` | Where the path → capability SID map is stored. See [The SID cache](#the-sid-cache). |
+| `-restore <file>` | Standalone action: remove every capability grant recorded in that SID cache JSON, restore the Medium label, and drop the cleaned entries from the file. Needs no `-exec` or `-path`. See [Restoring from a SID cache](#restoring-from-a-sid-cache). |
 | `-dry-run` | Print the plan; change nothing, launch nothing. |
 | `-verbose` | Report the child's exit code after it ends. |
 | `-version` | Print `sbxshell <version>` and exit `0`. |
@@ -99,6 +100,9 @@ sbxshell -path "D:\work" -integrity low -label low -exec cmd.exe -dry-run
 # Undo: give a folder its normal behavior back
 sbxshell -path "D:\work" -label medium -exec cmd.exe
 
+# Bulk undo: clean every grant recorded in a SID cache file
+sbxshell -restore "C:\ProgramData\sbxshell\SIDCache.json"
+
 # Everything from a config file
 sbxshell -config config.json
 
@@ -132,8 +136,8 @@ A rerun on an already-provisioned folder prints `paths     : already labeled low
 | --- | --- |
 | `0` | The child exited `0`, or an information flag (`-help`, `-license`, `-version`) was used and nothing ran. |
 | *n* | The child's own exit code. |
-| `1` | `sbxshell` itself failed — bad token, denied label, unusable cache. The child was not started. |
-| `2` | Usage error: unknown flag, missing `-exec`, invalid level. |
+| `1` | `sbxshell` itself failed — bad token, denied label, unusable cache, or an entry `-restore` could not clean. The child was not started. |
+| `2` | Usage error: unknown flag, missing `-exec`, missing `-restore` path, invalid level. |
 
 ## Configuration file
 
@@ -260,6 +264,36 @@ sbxshell -path "D:\work\scratch" -label medium -exec cmd.exe
 That removes the capability ACEs, the `Everyone` delete-child deny and the root
 delete deny, and restores the Medium label. Re-running a label on a path that
 already has it is a no-op that reports `paths     : already labeled low (…)`.
+
+## Restoring from a SID cache
+
+`-label medium` needs every path on the command line. When a cache has
+accumulated grants from several runs, or you no longer remember the paths,
+`-restore` takes the cache file itself and undoes everything it records. It is a
+standalone action: the other sandbox flags are ignored, and the information
+flags (`-help`, `-license`, `-version`) still win if combined with it.
+
+```powershell
+sbxshell -restore "C:\ProgramData\sbxshell\SIDCache.json"
+```
+
+For every `path → SID` entry in that file it:
+
+1. removes that capability SID's ACEs (the allow entry, the root `DENY DELETE`
+   and the `Everyone` `FILE_DELETE_CHILD` deny) from the path and **all existing
+   descendants**, restoring each object's label to Medium — the same end state
+   as `-label medium`, including children that the first provisioning stamped
+   explicitly;
+2. drops the entry from the cache file.
+
+Missing paths are dropped too, and an entry whose ACEs are already gone counts
+as clean and is dropped: the cache is allowed to be stale after a partial
+restore, and restoring the same file twice is harmless. An entry whose ACL write
+fails stays in the cache and is reported, so a later run can retry it; the other
+entries are still cleaned. The file is only rewritten when at least one entry
+was dropped. As with `-label medium`, changing an object's DACL or label needs
+write-owner/full control of it, so a path you do not own is reported rather than
+forced.
 
 ## Troubleshooting
 
