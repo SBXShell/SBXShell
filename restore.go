@@ -121,11 +121,20 @@ func restoreSIDCache(path string, logf func(string, ...any)) (restoreStats, erro
 }
 
 // restoreCapability removes one capability identity from root and, for a
-// directory, from every existing child. The children need the explicit walk
-// because the first provisioning stamped the ones that already existed; those
-// ACEs are not inherited and would survive a root-only change. Walking every
-// time (rather than skipping when the root looks clean) is what lets a cache
-// that is stale after a partial restore converge.
+// directory, from every existing child. The walk is mandatory for both
+// generations of on-disk state:
+//
+//   - Older sbxshell versions stamped every existing child with an explicit
+//     (non-inherited) copy of the root's ACE and label. Removing the root ACE
+//     does not remove those copies.
+//   - Current versions write the root only and let Windows propagate the
+//     inheritable ACE and label to the children. The root revoke removes those
+//     inherited copies, but the walk still visits each child to catch a
+//     protected child that never inherited, a stale cache entry, or a tree left
+//     halfway restored.
+//
+// Walking every time (rather than skipping when the root looks clean) is what
+// lets a cache that is stale after a partial restore converge.
 //
 // A failure on one object does not stop the walk: the rest of the tree is still
 // cleaned, and the joined error tells the caller to keep the cache entry for a

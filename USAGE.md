@@ -34,7 +34,7 @@ If the child tries to write outside the granted folders it gets
 | `-label <level>` | Integrity label written onto the **paths**: `none` (default), `medium`, `low`, `high`. `low` also installs the write allowlist, `medium` removes it again. |
 | `-stdio <mode>` | `auto` (default), `inherit` or `pipe`. |
 | `-temp <dir>` | Use this directory as the child's `TEMP`/`TMP` instead of a generated one. A directory you name is reused and never deleted. |
-| `-recursive` | Re-walk the existing children of each directory path, even when the root already looks provisioned. This is the repair mode. |
+| `-recursive` | Force each directory root's label/ACL to be rewritten so Windows re-propagates inheritance over the existing children, even when the root already looks provisioned. This is the repair mode; it does not make `sbxshell` walk the children. |
 | `-sidcache <file>` | Where the path → capability SID map is stored. See [The SID cache](#the-sid-cache). |
 | `-restore <file>` | Standalone action: remove every capability grant recorded in that SID cache JSON, restore the Medium label, and drop the cleaned entries from the file. Needs no `-exec` or `-path`. See [Restoring from a SID cache](#restoring-from-a-sid-cache). |
 | `-dry-run` | Print the plan; change nothing, launch nothing. |
@@ -234,7 +234,8 @@ directory is created if missing.
 A *malformed* cache is fatal wherever it lives, rather than quietly starting
 over: rewriting it would orphan the ACEs already on disk and mint a second
 identity for the same folder. Delete the file by hand if you really want to
-start fresh, then run with `-recursive`.
+start fresh, then run with `-recursive` to force a fresh root rewrite and
+propagation.
 
 The cache file, and the `%ProgramData%\sbxshell` directory, are labeled
 **Medium**, so a Low-integrity sandbox cannot rewrite its own allowlist. The
@@ -243,15 +244,22 @@ share with you.
 
 ## Children that already existed
 
-`(OI)(CI)` inheritance only covers objects created *after* the label is written.
-A file that was already inside a granted folder would keep its old descriptor,
-and because the parent is writable, no-write-up does not stop a Low child from
-deleting it and putting a Low file in its place.
+`(OI)(CI)` inheritance covers objects created *after* the label is written, but
+`SetNamedSecurityInfo` also runs Windows' inheritance pass over the children
+that already exist. A grant therefore writes the root once and does no Go-side
+tree walk: the existing children inherit the same capability ACE and Low label,
+and the pre-existing-child problem is closed by Windows rather than by stamping
+each child explicitly.
 
-So the first provisioning of a directory walks the existing tree and stamps each
-child with the root's label and ACE. Reruns skip objects that already look
-right; `-recursive` forces the walk again, which is how you repair a run that
-was interrupted halfway through a large tree.
+Reruns see the root already exact and do nothing. `-recursive` forces the root
+rewrite so Windows re-runs the inheritance pass; that is how you repair a run
+that was interrupted halfway through a large tree, without turning every child
+into an explicit copy. Inherently, this is still Windows' best effort: a child
+with a protected DACL or inheritance disabled keeps its own descriptor.
+
+Trees provisioned by older sbxshell versions may still carry explicit copies of
+the root's ACE and label on children. New grants do not add more; `-label medium`
+and `-restore` remove them (see below).
 
 ## Undo
 
@@ -262,8 +270,11 @@ sbxshell -path "D:\work\scratch" -label medium -exec cmd.exe
 ```
 
 That removes the capability ACEs, the `Everyone` delete-child deny and the root
-delete deny, and restores the Medium label. Re-running a label on a path that
-already has it is a no-op that reports `paths     : already labeled low (…)`.
+delete deny, and restores the Medium label. For a directory it still walks the
+existing children: removing the root ACE already removes the inherited copies,
+but older trees have explicit non-inherited copies that only the walk can
+remove. Re-running a label on a path that already has it is a no-op that reports
+`paths     : already labeled low (…)`.
 
 ## Restoring from a SID cache
 
@@ -282,8 +293,9 @@ For every `path → SID` entry in that file it:
 1. removes that capability SID's ACEs (the allow entry, the root `DENY DELETE`
    and the `Everyone` `FILE_DELETE_CHILD` deny) from the path and **all existing
    descendants**, restoring each object's label to Medium — the same end state
-   as `-label medium`, including children that the first provisioning stamped
-   explicitly;
+   as `-label medium`. The walk covers both generations: explicit copies left by
+   older versions and inherited copies from the current root-only provisioning
+   (a protected child that never inherited is checked and restored too);
 2. drops the entry from the cache file.
 
 Missing paths are dropped too, and an entry whose ACEs are already gone counts

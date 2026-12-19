@@ -96,7 +96,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&sidCacheFlag, "sidcache", "", "JSON file mapping paths to capability SIDs (default: %ProgramData%\\sbxshell\\SIDCache.json)")
 	fs.StringVar(&tempFlag, "temp", "", "temp directory handed to the child")
 	fs.StringVar(&restoreFlag, "restore", "", "remove the grants recorded in a SID cache JSON file, then drop its entries")
-	fs.BoolVar(&recursive, "recursive", false, "re-walk the existing children of each directory path")
+	fs.BoolVar(&recursive, "recursive", false, "force the root label/ACL rewrite so Windows re-propagates inheritance to existing children")
 	fs.BoolVar(&dryRun, "dry-run", false, "print the plan without relabeling or launching")
 	fs.BoolVar(&verbose, "verbose", false, "verbose output")
 	fs.BoolVar(&showVersion, "version", false, "print the version")

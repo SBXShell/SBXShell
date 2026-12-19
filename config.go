@@ -93,7 +93,8 @@ type Config struct {
 	// "low" or "high". It never changes the integrity label of the paths; that
 	// is Label.Level.
 	Integrity string `json:"integrity"`
-	// Recursive also labels the existing children of each directory path.
+	// Recursive forces a rewrite of each directory root's label/ACL so Windows
+	// re-propagates inheritance to the existing children. It does not walk them.
 	Recursive bool `json:"recursive"`
 	// Stdio is "auto" (default), "inherit" or "pipe".
 	Stdio string `json:"stdio"`

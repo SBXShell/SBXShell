@@ -102,13 +102,20 @@ func labelSatisfied(sd *windows.SECURITY_DESCRIPTOR, level Integrity, isDir bool
 	if err != nil {
 		return false, err
 	}
+	return labelInfoMatches(info, level, isDir), nil
+}
+
+// labelInfoMatches applies the same rule as labelSatisfied to a label already
+// read back from an object. Directories need OI|CI: the root label is what
+// carries the level to the existing and future children.
+func labelInfoMatches(info labelInfo, level Integrity, isDir bool) bool {
 	if info.SID != level.sid() {
-		return false, nil
+		return false
 	}
 	if !isDir {
-		return true, nil
+		return true
 	}
-	return info.Flags&(objectInheritAce|containerInheritAce) == objectInheritAce|containerInheritAce, nil
+	return info.Flags&(objectInheritAce|containerInheritAce) == objectInheritAce|containerInheritAce
 }
 
 // labelSACL builds the SACL that carries a label ACE. The returned descriptor
@@ -177,8 +184,9 @@ type provisioner struct {
 	revoke bool
 	// caps is nil when no capability identity is involved (label-only runs).
 	caps *capabilitySet
-	// recursive forces a walk over every existing child even when the target
-	// itself is already compliant.
+	// recursive forces the root security descriptor to be rewritten so Windows
+	// re-runs automatic inheritance over the existing tree. It does not make
+	// sbxshell walk the children.
 	recursive bool
 	logf      func(string, ...any)
 
@@ -242,30 +250,35 @@ func (p *provisioner) apply(t Target) (editResult, error) {
 	return applyObjectEdit(edit)
 }
 
-// provisionAll provisions every target and, where required, the existing
-// children beneath each directory.
+// provisionAll provisions every target. Grants are written at the root only:
+// Windows automatically propagates inheritable ACEs and labels to the existing
+// children. Only an undo (-label medium) still walks, because trees provisioned
+// by older versions carry explicit non-inherited copies that a root-only change
+// cannot remove.
 func (p *provisioner) provisionAll(targets []Target) error {
 	for _, t := range targets {
 		edit, err := p.editFor(t)
 		if err != nil {
 			return err
 		}
+		if p.recursive && t.IsDir {
+			// -recursive is a repair knob now: rewrite the root so Windows
+			// re-imposes inheritance on the existing tree.
+			edit.Force = true
+		}
 		res, err := applyObjectEdit(edit)
 		if err != nil {
 			return err
 		}
 		p.count(res)
-		if !t.IsDir {
+		if !t.IsDir || p.level != IntegrityMedium {
 			continue
 		}
-		// A directory whose own allowlist is already exact is treated as
-		// converged: inheritance has stamped every child created since, and a
-		// re-walk of a large tree on every launch is not worth it. -recursive
-		// forces the walk anyway, which is how you repair an interrupted run.
-		if res.Satisfied && !p.recursive {
-			continue
-		}
-		if err := p.provisionTree(t, edit); err != nil {
+		// Undo path only. The root change already removes the inherited copies;
+		// this sweep removes the explicit legacy copies (and any inherited
+		// copy left by a partial or blocked propagation), and converges a tree
+		// whose root already looked clean.
+		if err := p.walkChildren(t, edit); err != nil {
 			return err
 		}
 	}
@@ -281,19 +294,14 @@ func (p *provisioner) count(res editResult) {
 	p.changed++
 }
 
-// provisionTree stamps the existing children of a directory with the *parent's*
-// identity. It deliberately reuses the root's SID rather than deriving a fresh
-// one per child: children are meant to be reachable through the parent's
-// inheritable ACE, and minting an identity for every file in a tree would bloat
-// the SID cache with identities no token ever carries.
-//
-// Inheritance only covers objects created after the label/ACE write; anything
-// that already existed keeps its old descriptor. That matters for more than
-// neatness: a Low directory whose child is still Medium can still have the child
-// deleted through the directory's FILE_DELETE_CHILD right (the parent is
-// writable, so no-write-up is satisfied), after which the child is replaced by a
-// Low file the sandbox owns. Stamping existing children closes that.
-func (p *provisioner) provisionTree(root Target, rootEdit objectEdit) error {
+// walkChildren applies the root's undo edit to its existing children. Grants do
+// not use this any more: the inheritable root ACE and label reach existing
+// children through Windows' automatic propagation. Undo still needs the sweep
+// because older sbxshell versions stored explicit, non-inherited copies of the
+// root ACE and label on those children; removing the root's ACE does not remove
+// them. Reusing the root's SID here keeps the cleanup targeted at exactly the
+// grant recorded for this path.
+func (p *provisioner) walkChildren(root Target, rootEdit objectEdit) error {
 	return filepath.WalkDir(root.Path, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -307,6 +315,10 @@ func (p *provisioner) provisionTree(root Target, rootEdit objectEdit) error {
 		child := rootEdit
 		child.Path = path
 		child.IsDir = d.IsDir()
+		// -recursive forces only the root rewrite. A forced child would re-run
+		// propagation from every node of the tree, which is exactly the cost
+		// this change removes.
+		child.Force = false
 		res, err := applyObjectEdit(child)
 		if err != nil {
 			return err

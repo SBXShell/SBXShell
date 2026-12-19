@@ -67,6 +67,12 @@ type objectEdit struct {
 	// every ACE the allowlist consists of. At most one is set.
 	Grant  *windows.SID
 	Revoke *windows.SID
+
+	// Force calls SetNamedSecurityInfo even when the object already matches the
+	// desired state. On a directory that makes Windows re-impose the current
+	// inheritance model on the existing children; sbxshell itself still does
+	// not walk them. This is what -recursive uses for repair.
+	Force bool
 }
 
 // editResult reports what an apply actually had to do.
@@ -106,11 +112,11 @@ func applyObjectEdit(edit objectEdit) (editResult, error) {
 	wantDACL := false
 	switch {
 	case edit.Grant != nil:
-		wantDACL = !grantSatisfied(dacl, edit.Grant, edit.IsDir)
+		wantDACL = edit.Force || !grantSatisfied(dacl, edit.Grant, edit.IsDir)
 	case edit.Revoke != nil:
-		wantDACL = grantPresent(dacl, edit.Revoke) || worldDenyPresent(dacl)
+		wantDACL = edit.Force || grantPresent(dacl, edit.Revoke) || worldDenyPresent(dacl)
 	}
-	needLabel := edit.Label.valid() && !haveLabel
+	needLabel := edit.Label.valid() && (edit.Force || !haveLabel)
 
 	if !wantDACL && !needLabel {
 		return editResult{Satisfied: true}, nil
@@ -121,6 +127,13 @@ func applyObjectEdit(edit objectEdit) (editResult, error) {
 		newDACL, err = buildDACL(dacl, edit)
 		if err != nil {
 			return editResult{}, err
+		}
+		if newDACL == nil && edit.Force {
+			// A forced revoke that matched nothing still needs a DACL write so
+			// Windows re-imposes inheritance. Re-setting the current DACL is
+			// safe when there is one; never pass nil as newDACL, because
+			// DACL_SECURITY_INFORMATION with a nil ACL installs a NULL DACL.
+			newDACL = dacl
 		}
 	}
 
@@ -140,6 +153,11 @@ func applyObjectEdit(edit objectEdit) (editResult, error) {
 	if newSACL != nil {
 		info |= windows.LABEL_SECURITY_INFORMATION
 	}
+	if info == 0 {
+		// Forced revoke with no matching ACE, no DACL to re-write, and no label
+		// to install: there is nothing to send and no NULL DACL to risk.
+		return editResult{Satisfied: true}, nil
+	}
 	if err := windows.SetNamedSecurityInfo(edit.Path, windows.SE_FILE_OBJECT, info,
 		nil, nil, newDACL, newSACL); err != nil {
 		return editResult{}, editError(edit, err)
@@ -157,8 +175,11 @@ func applyObjectEdit(edit objectEdit) (editResult, error) {
 		if err != nil {
 			return editResult{Changed: true}, err
 		}
-		if info.SID != edit.Label.sid() {
-			return editResult{Changed: true}, fmt.Errorf("label readback for %s is %s, want %s", edit.Path, orNone(info.SID), edit.Label.sid())
+		if !labelInfoMatches(info, edit.Label, edit.IsDir) {
+			if info.SID != edit.Label.sid() {
+				return editResult{Changed: true}, fmt.Errorf("label readback for %s is %s, want %s", edit.Path, orNone(info.SID), edit.Label.sid())
+			}
+			return editResult{Changed: true}, fmt.Errorf("label readback for %s is %s but not inheritable (flags 0x%x), want OI|CI", edit.Path, orNone(info.SID), info.Flags)
 		}
 	}
 	if wantDACL && edit.Grant != nil {

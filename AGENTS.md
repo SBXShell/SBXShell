@@ -67,11 +67,11 @@ $env:GOFLAGS  = "-mod=mod"
 | `config.go` | Schema, defaults, CLI merge, validation, target safety guards. Pure Go. |
 | `cmdline.go` | `-args` tokenizer (CRT / `CommandLineToArgvW` quoting rules). |
 | `token.go` | Restricted token derived from the current process, integrity level. |
-| `integrity.go` | Targets, label read/write and verification, the provisioner (label + allowlist, tree sweep), the private temp dir. |
+| `integrity.go` | Targets, label read/write and verification, the provisioner (root-only label + allowlist; legacy undo sweep for `-label medium`), the private temp dir. |
 | `capability.go` | Capability SID derivation, path canonicalization, temp identity. |
-| `acl.go` | DACL editing: the three grant ACEs, byte-precise revoke, ACE inspection. |
+| `acl.go` | DACL editing: the three grant ACEs, byte-precise revoke, ACE inspection, forced root rewrite for `-recursive`. |
 | `sidcache.go` | Path → SID map, candidate locations, atomic write, Medium protection. |
-| `restore.go` | `-restore` subaction: revoke every grant in a SID cache (walking descendants) and drop the cleaned entries. |
+| `restore.go` | `-restore` subaction: revoke every grant in a SID cache (walking descendants for both legacy explicit and current inherited state) and drop the cleaned entries. |
 | `env.go` | Child environment block. |
 | `launch.go` | `CreateProcessAsUser` via `SysProcAttr.Token`, stdio modes, Ctrl+C. |
 | `job.go` | Kill-on-close job object so no sandboxed process outlives `sbxshell`. |
@@ -152,11 +152,21 @@ shows up in a clone and on GitHub without any CDN.
     `Everyone` `FILE_DELETE_CHILD` on directories, and deny the capability SID
     `DELETE|FILE_DELETE_CHILD` on the granted root itself, non-inheritable. The
     last one is what stops the child deleting its own grant.
-12. **Stamp the children that already exist.** `(OI)(CI)` only covers objects
-    created later. A pre-existing child keeps its old descriptor, and since the
-    parent is writable, no-write-up does not stop a Low child from deleting it
-    and putting a Low file in its place. The sweep is mandatory on the first
-    provision; children take the *root's* SID, not one of their own.
+12. **Use Windows inheritance, and do not stamp children in a normal grant.**
+    `SetNamedSecurityInfo` runs Windows' inheritance propagation synchronously,
+    so the inheritable `(OI)(CI)` allow ACE, the `Everyone` deny and the label
+    written at a granted root reach the children that already exist. A grant
+    writes the root only; children inherit and take the *root's* SID, not one of
+    their own. `-recursive` forces one root rewrite so Windows re-imposes
+    inheritance; it does not walk. A walk remains mandatory only for undo:
+    `-label medium` and `-restore` walk existing children to remove the explicit
+    non-inherited ACEs and labels left by older sbxshell versions (and to repair
+    a stale or partly restored tree), reusing the root's SID. Descendant
+    propagation is Windows' best effort: a child with a protected DACL or
+    inheritance disabled will not receive the grant, and sbxshell does not walk
+    to discover it. Do not reintroduce per-child provisioning on the grant path
+    "just in case" — it triggers a fresh subtree propagation and readback at
+    every node, which is the cost this design removes.
 13. **Cache policy.** An explicit `-sidcache` never falls back — a write failure
     is an error. The default location falls back from
     `%ProgramData%\sbxshell\SIDCache.json` to `.sbxshell-SIDCache.json` in the

@@ -160,7 +160,7 @@ func TestE2ELowIntegrityFileTarget(t *testing.T) {
 	}
 }
 
-func TestE2ELowIntegrityRecursive(t *testing.T) {
+func TestE2ELowIntegrityInheritsToExistingChildren(t *testing.T) {
 	e2eGuard(t)
 	exe := buildSbxshell(t)
 	box := filepath.Join(t.TempDir(), "box")
@@ -172,17 +172,20 @@ func TestE2ELowIntegrityRecursive(t *testing.T) {
 	if err := os.WriteFile(existing, []byte("old\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	cachePath := filepath.Join(t.TempDir(), "SIDCache.json")
 
-	res := runSbx(t, exe, "-path", box, "-integrity", "low", "-label", "low", "-recursive",
+	// No -recursive: the root write alone must reach the pre-existing tree
+	// through Windows' automatic inheritance.
+	res := runSbx(t, exe, "-path", box, "-sidcache", cachePath,
+		"-integrity", "low", "-label", "low",
 		"-exec", "cmd.exe", "-args", `/c echo new > sub\created.txt`)
 	if res.code != 0 {
-		t.Fatalf("recursive run failed (exit %d):\n%s", res.code, res.output)
+		t.Fatalf("run failed (exit %d):\n%s", res.code, res.output)
 	}
 	if _, err := os.Stat(filepath.Join(sub, "created.txt")); err != nil {
 		t.Fatalf("the child could not write into the pre-existing subdirectory: %v\n%s", err, res.output)
 	}
-	// The children that existed before the run must be writable too, whether the
-	// system propagated the inherited label or -recursive labeled them.
+	sid, _ := testCapabilitySID(t, box)
 	for _, p := range []string{sub, existing} {
 		info, err := readLabel(p)
 		if err != nil {
@@ -190,6 +193,31 @@ func TestE2ELowIntegrityRecursive(t *testing.T) {
 		}
 		if info.SID != IntegrityLow.sid() {
 			t.Fatalf("%s label = %q, want %q", p, orNone(info.SID), IntegrityLow.sid())
+		}
+		kinds := capabilityACEs(t, p, sid)
+		if kinds.explicitAllow != 0 || kinds.explicitDeny != 0 {
+			t.Fatalf("%s was stamped explicitly instead of inheriting: %+v", p, kinds)
+		}
+		if kinds.inheritedAllow == 0 {
+			t.Fatalf("%s did not inherit the capability allow ACE: %+v", p, kinds)
+		}
+	}
+
+	// -recursive is a repair rewrite of the root now. It must force a write
+	// without turning the children into explicit copies.
+	res = runSbx(t, exe, "-path", box, "-sidcache", cachePath,
+		"-integrity", "low", "-label", "low", "-recursive",
+		"-exec", "cmd.exe", "-args", "/c exit 0")
+	if res.code != 0 {
+		t.Fatalf("recursive run failed (exit %d):\n%s", res.code, res.output)
+	}
+	if !strings.Contains(res.output, "relabeled low via native API") {
+		t.Fatalf("-recursive did not rewrite the root:\n%s", res.output)
+	}
+	for _, p := range []string{sub, existing} {
+		kinds := capabilityACEs(t, p, sid)
+		if kinds.explicitAllow != 0 || kinds.explicitDeny != 0 {
+			t.Fatalf("-recursive stamped %s explicitly: %+v", p, kinds)
 		}
 	}
 }
@@ -545,6 +573,22 @@ func TestE2ERestoreFromSIDCache(t *testing.T) {
 	sid, err := windows.StringToSid(sidStr)
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// The current provisioning path writes only the root; the children must
+	// already carry the inherited capability ACE and Low label before restore.
+	for _, p := range []string{sub, keep} {
+		info, err := readLabel(p)
+		if err != nil {
+			t.Fatalf("readLabel(%s) before restore: %v", p, err)
+		}
+		if info.SID != IntegrityLow.sid() {
+			t.Fatalf("%s label before restore = %q, want %q", p, orNone(info.SID), IntegrityLow.sid())
+		}
+		kinds := capabilityACEs(t, p, sid)
+		if kinds.inheritedAllow == 0 || kinds.explicitAllow != 0 {
+			t.Fatalf("%s did not remain inheritance-only before restore: %+v", p, kinds)
+		}
 	}
 
 	// -restore is a standalone action: no -path, -exec or config file.

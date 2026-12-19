@@ -107,8 +107,9 @@ the whole session, subsystem requests included.
    process may write to** — and nothing else.
 3. If `-label` is set, each `-path` target gets that integrity label, written
    with a no-write-up (`NW`) ACE. Directories get `(OI)(CI)` inheritance so
-   files created later stay writable. This decides **which objects are
-   writable** — and nothing else.
+   files created later stay writable, and Windows applies the inheritable ACE
+   and label to the children that already exist when the root is written. This
+   decides **which objects are writable** — and nothing else.
 4. With `-label low`, the token also becomes **write-restricted**
    (`WRITE_RESTRICTED`) and carries one **capability SID** per granted path as a
    *restricting* SID. Each granted path then gets three ACEs: an allow entry for
@@ -116,13 +117,17 @@ the whole session, subsystem requests included.
    FILE_DELETE_CHILD` for `Everyone` on directories, and a non-inheritable
    `DENY DELETE` for the capability SID on the granted root so the child cannot
    delete its own grant.
-5. Children that already existed under a granted directory are stamped with the
-   same label and ACE, because inheritance only covers objects created later.
+5. Provisioning writes the granted root only. Windows performs the synchronous
+   inheritance pass over the existing children; `sbxshell` does not walk them or
+   stamp per-child copies. `-recursive` forces one root rewrite so Windows
+   re-propagates inheritance (the repair path). Children whose own DACL blocks
+   inheritance do not receive the grant — see "What this is not".
 6. The child is created with `CreateProcessAsUser` through
    `exec.Cmd.SysProcAttr.Token`, is placed in a job object configured with
    `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, and inherits your console.
-7. Every label and every allow entry is read back and compared before the child
-   starts. If anything fails, the child is never launched.
+7. The root label and allow entry are read back and compared before the child
+   starts; descendant propagation is Windows' job. If anything fails, the child
+   is never launched.
 
 Windows enforces the rest. The access check runs twice: once against your normal
 groups, and — for write-class access only — once against the restricting SIDs.
@@ -176,9 +181,9 @@ So two sandboxes are genuinely separate: a Low child holding folder A's
 capability SID cannot create, modify or delete anything in Low folder B, because
 B's DACL never names A's SID and B denies `FILE_DELETE_CHILD` to `Everyone`.
 
-Details — the SID cache and its fallback locations, `-recursive` repair, and how
-to undo all of this (including `-restore <cache.json>`, a bulk undo driven by a
-SID cache file) — are in **[USAGE.md](USAGE.md)**.
+Details — the SID cache and its fallback locations, the `-recursive` forced
+re-propagation, and how to undo all of this (including `-restore <cache.json>`,
+a bulk undo driven by a SID cache file) — are in **[USAGE.md](USAGE.md)**.
 
 ## What this is not
 
@@ -189,6 +194,10 @@ SID cache file) — are in **[USAGE.md](USAGE.md)**.
   something else is not addressed at all. Treat it as a guardrail, not a jail.
 - **Not read-confidential.** Only writes take the restricting-SID pass, so a
   sandboxed child can still read another sandbox's files. It cannot modify them.
+- **Not a promise about protected children.** Granting a directory relies on
+  Windows inheritance. A child with a protected DACL or inheritance disabled
+  keeps its descriptor and does not receive the capability ACE or Low label;
+  a normal grant does not walk descendants to detect that case.
 - **Not an elevation helper.** `-exec` runs as you; there is no "run as
   administrator" path, and `high` is only for the SYSTEM case.
 - **Not a network or registry sandbox.** Integrity labels apply to securable

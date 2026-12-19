@@ -153,10 +153,10 @@ func TestRestoreSIDCacheDropsStaleEntry(t *testing.T) {
 }
 
 // TestRevokingParentDoesNotRemoveStampedChildAce documents why -restore walks
-// descendants: provisioning stamps children that already existed with explicit
-// (non-inherited) ACEs, and a parent-only DACL change does not touch those.
-// Real caches show both forms: some children carry only the inherited ACE,
-// others both the inherited and the explicit one.
+// descendants: older sbxshell versions stamped children that already existed
+// with explicit (non-inherited) ACEs, and a parent-only DACL change does not
+// touch those. Current provisioning relies on inheritance, but those legacy
+// trees are still on disk and their caches still name the root SID.
 func TestRevokingParentDoesNotRemoveStampedChildAce(t *testing.T) {
 	root := t.TempDir()
 	child := filepath.Join(root, "child")
@@ -173,8 +173,9 @@ func TestRevokingParentDoesNotRemoveStampedChildAce(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Provision the parent, then stamp the child with its own explicit ACE the
-	// way provisionTree does.
+	// Reproduce the previous version's on-disk state: grant the parent, then
+	// stamp the child with its own explicit ACE the way the old provisioning
+	// tree sweep did.
 	grantCapability(t, root, true, sid)
 	grantCapability(t, child, true, sid)
 
