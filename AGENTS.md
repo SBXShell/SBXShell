@@ -448,6 +448,10 @@ Rules:
 - No `panic` outside `main`; no global mutable state. `main` stays thin so the
   logic is testable.
 - Windows-only: platform-specific files use the `_windows.go` suffix.
+- **Documentation never contains dates.** Neither file names nor headings/body
+  text in documentation include dates. Planning notes live in the gitignored
+  `docs/plans/`. Release notes and design notes state behavior, evidence and
+  limits, not a dated diary or filler.
 - **`.gitattributes` pins `eol=lf` for the whole tree, and must stay.** The
   Windows CI runner checks out with `core.autocrlf=true` by default; without
   that rule every `.go` file arrives with CRLF and `gofmt -l .` fails the

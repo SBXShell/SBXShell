@@ -12,6 +12,9 @@ sbxshell.exe
 # scratch trees used by end-to-end checks
 /.sbxtest/
 
+# local planning notes (keep the plan file out of the repository)
+/docs/plans/
+
 # editor noise
 /.idea/
 /.vscode/
