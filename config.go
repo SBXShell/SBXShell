@@ -89,6 +89,13 @@ type Config struct {
 	Cwd   string   `json:"cwd"`
 	Paths []string `json:"paths"`
 
+	// MXC selects the Microsoft Execution Containers ProcessContainer backend.
+	// The boolean form is intentional: there is no path value.
+	MXC bool `json:"mxc"`
+	// ReadPaths are read-only grants in MXC mode. They are rejected when MXC is
+	// not selected.
+	ReadPaths []string `json:"read_paths"`
+
 	// Integrity is the integrity level of the child process: "medium" (default),
 	// "low" or "high". It never changes the integrity label of the paths; that
 	// is Label.Level.
@@ -207,6 +214,7 @@ func loadConfig(path string) (*Config, error) {
 // overrides carries CLI flag values on top of a (possibly absent) config file.
 type overrides struct {
 	paths     []string
+	readPaths []string
 	exec      string
 	args      string
 	argsSet   bool
@@ -216,6 +224,8 @@ type overrides struct {
 	label     string
 	sidCache  string
 	temp      string
+	mxc       bool
+	mxcSet    bool
 	recursive bool
 	verbose   bool
 	dryRun    bool
@@ -245,6 +255,12 @@ func buildConfig(cfgPath string, ov overrides) (*Config, error) {
 	}
 	if len(ov.paths) > 0 {
 		cfg.Paths = append(cfg.Paths, ov.paths...)
+	}
+	if len(ov.readPaths) > 0 {
+		cfg.ReadPaths = append(cfg.ReadPaths, ov.readPaths...)
+	}
+	if ov.mxcSet {
+		cfg.MXC = ov.mxc
 	}
 	if ov.integrity != "" {
 		cfg.Integrity = ov.integrity
@@ -331,14 +347,32 @@ func (c *Config) finalize() error {
 		}
 	}
 
+	if c.MXC {
+		if err := c.validateMXCConflicts(level, labelLevel, mode, hasConsole()); err != nil {
+			return err
+		}
+	} else if len(c.ReadPaths) > 0 {
+		return usagef(`read paths require -mxc: pass -mxc or remove -readpath / "read_paths"`)
+	}
+
 	if len(c.Paths) == 0 {
-		return usagef(`no sandbox path: pass -path <dir|file> (repeatable) or set "paths" in the config file`)
+		if !c.MXC || len(c.ReadPaths) == 0 {
+			if c.MXC {
+				return usagef(`no sandbox path: pass -path <dir|file> or -readpath <dir|file> (repeatable)`)
+			}
+			return usagef(`no sandbox path: pass -path <dir|file> (repeatable) or set "paths" in the config file`)
+		}
 	}
 	paths, err := normalizePaths(c.Paths)
 	if err != nil {
 		return err
 	}
 	c.Paths = paths
+	readPaths, err := normalizePaths(c.ReadPaths)
+	if err != nil {
+		return err
+	}
+	c.ReadPaths = readPaths
 
 	c.Targets = nil
 	c.Warnings = nil
@@ -350,6 +384,9 @@ func (c *Config) finalize() error {
 		target := Target{Path: p, IsDir: info.IsDir()}
 		c.Targets = append(c.Targets, target)
 
+		if c.MXC {
+			continue
+		}
 		warn, err := checkTargetSafety(target, labelLevel)
 		if err != nil {
 			return err
@@ -358,10 +395,16 @@ func (c *Config) finalize() error {
 			c.Warnings = append(c.Warnings, warn)
 		}
 	}
+	for _, p := range c.ReadPaths {
+		if _, err := os.Stat(p); err != nil {
+			return usagef("read path %q: %v", p, err)
+		}
+	}
 
 	// Land in the first directory path by default: that is what a user asking
-	// for a sandboxed shell in a folder expects.
-	if c.Cwd == "" && c.Targets[0].IsDir {
+	// for a sandboxed shell in a folder expects. MXC must not fall back to the
+	// system drive: its default cwd is not sbxshell's.
+	if c.Cwd == "" && len(c.Targets) > 0 && c.Targets[0].IsDir {
 		c.Cwd = c.Targets[0].Path
 	}
 	if c.Cwd != "" {
@@ -386,6 +429,12 @@ func (c *Config) finalize() error {
 			return usagef("temp dir %q: %v", c.Temp.Dir, err)
 		}
 		c.Temp.Dir = filepath.Clean(abs)
+	}
+
+	if c.MXC {
+		if err := c.validateMXCPaths(); err != nil {
+			return err
+		}
 	}
 
 	return nil

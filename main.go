@@ -52,10 +52,65 @@ func printUsage(fs *flag.FlagSet, w io.Writer) {
 	fmt.Fprint(w, "from the related path and its existing children (restoring the Medium\n")
 	fmt.Fprint(w, "label), and drops the cleaned entries from that file. It is a standalone\n")
 	fmt.Fprint(w, "action: no -exec, -path or config file is needed.\n\n")
+	fmt.Fprint(w, "With -mxc, sbxshell runs the child under MXC ProcessContainer instead of the\n")
+	fmt.Fprint(w, "token/ACL backend. -path grants are read-write and -readpath grants are\n")
+	fmt.Fprint(w, "read-only. The mode loads mxc_ffi.dll version 1.3.0 from the executable's\n")
+	fmt.Fprint(w, "directory or native System32 and creates no token, DACL, label, sbxshell\n")
+	fmt.Fprint(w, "temp or SID cache. It is non-interactive: console-inherit stdio is refused.\n\n")
 	fmt.Fprint(w, "sbxshell -help prints this text, sbxshell -license prints the full license,\n")
 	fmt.Fprint(w, "sbxshell -version prints the version. None of them touches the sandbox.\n\n")
 	fmt.Fprint(w, "flags:\n")
 	fs.PrintDefaults()
+}
+
+// mxcFlagTakesValue reports whether a bare -mxc flag is immediately followed by
+// a positional token. Go's bool flags do not consume a following value, so
+// without this check `-mxc C:\work` would quietly become a child argument rather
+// than the path grant a user might expect. `-mxc=...` is already validated by
+// the flag package, and `--` remains the explicit program-argument separator.
+func mxcFlagTakesValue(fs *flag.FlagSet, args []string) bool {
+	type boolFlag interface{ IsBoolFlag() bool }
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" || len(arg) < 2 || arg[0] != '-' {
+			return false
+		}
+		name := arg[1:]
+		if strings.HasPrefix(name, "-") {
+			name = name[1:]
+		}
+		if name == "" || name[0] == '-' || name[0] == '=' {
+			return false
+		}
+		hasValue := false
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			name = name[:eq]
+			hasValue = true
+		}
+		f := fs.Lookup(name)
+		if f == nil {
+			// fs.Parse has already accepted the command line, so this is
+			// unreachable for a valid FlagSet; stop instead of guessing.
+			return false
+		}
+		isBool := false
+		if bf, ok := f.Value.(boolFlag); ok {
+			isBool = bf.IsBoolFlag()
+		}
+		if isBool {
+			if name == "mxc" && !hasValue && i+1 < len(args) {
+				next := args[i+1]
+				if next != "--" && !(len(next) > 1 && next[0] == '-') {
+					return true
+				}
+			}
+			continue
+		}
+		if !hasValue && i+1 < len(args) {
+			i++
+		}
+	}
+	return false
 }
 
 // realMain is main() without the process exit, so flag handling stays testable.
@@ -67,6 +122,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 
 	var (
 		pathFlags     stringList
+		readPathFlags stringList
 		configPath    string
 		execFlag      string
 		argsFlag      string
@@ -77,6 +133,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		sidCacheFlag  string
 		tempFlag      string
 		restoreFlag   string
+		mxc           bool
 		recursive     bool
 		dryRun        bool
 		verbose       bool
@@ -85,7 +142,9 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		showHelp      bool
 	)
 
-	fs.Var(&pathFlags, "path", "sandbox path, directory or file (repeatable)")
+	fs.Var(&pathFlags, "path", "sandbox path, directory or file (repeatable; read-write in MXC mode)")
+	fs.Var(&readPathFlags, "readpath", "read-only MXC path grant, directory or file (repeatable)")
+	fs.BoolVar(&mxc, "mxc", false, "run under MXC ProcessContainer instead of the token/ACL backend (needs mxc_ffi.dll 1.3.0)")
 	fs.StringVar(&configPath, "config", "", "JSON configuration file")
 	fs.StringVar(&execFlag, "exec", "", "program to run inside the sandbox")
 	fs.StringVar(&argsFlag, "args", "", `arguments for the program, e.g. "xxx --some 123"`)
@@ -97,7 +156,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.StringVar(&tempFlag, "temp", "", "temp directory handed to the child")
 	fs.StringVar(&restoreFlag, "restore", "", "remove the grants recorded in a SID cache JSON file, then drop its entries")
 	fs.BoolVar(&recursive, "recursive", false, "force the root label/ACL rewrite so Windows re-propagates inheritance to existing children")
-	fs.BoolVar(&dryRun, "dry-run", false, "print the plan without relabeling or launching")
+	fs.BoolVar(&dryRun, "dry-run", false, "print the plan without relabeling or launching (MXC: local preflight plus FFI host probe)")
 	fs.BoolVar(&verbose, "verbose", false, "verbose output")
 	fs.BoolVar(&showVersion, "version", false, "print the version")
 	fs.BoolVar(&showLicense, "license", false, "print the license and exit")
@@ -129,21 +188,32 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "sbxshell %s\n", versionString())
 		return 0
 	}
+	if mxcFlagTakesValue(fs, args) {
+		fmt.Fprintln(stderr, "sbxshell: -mxc is a boolean flag and takes no path value; use -path or -readpath")
+		return 2
+	}
 
 	argsSet := false
 	restoreSet := false
+	mxcSet := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "args":
 			argsSet = true
 		case "restore":
 			restoreSet = true
+		case "mxc":
+			mxcSet = true
 		}
 	})
 
 	// -restore is its own action, like the information flags: it needs no
 	// command, path or config file, and it never launches a child.
 	if restoreSet {
+		if mxc {
+			fmt.Fprintln(stderr, "sbxshell: -restore cannot be combined with -mxc")
+			return 2
+		}
 		if restoreFlag == "" {
 			fmt.Fprintln(stderr, "sbxshell: -restore needs a JSON file path")
 			return 2
@@ -158,7 +228,10 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 
 	cfg, err := buildConfig(configPath, overrides{
 		paths:     pathFlags,
+		readPaths: readPathFlags,
 		exec:      execFlag,
+		mxc:       mxc,
+		mxcSet:    mxcSet,
 		args:      argsFlag,
 		argsSet:   argsSet,
 		cwd:       cwdFlag,
@@ -207,6 +280,12 @@ type summary struct {
 // written, and the token is built before any user path is touched, so a token
 // failure never leaves a half-relabeled workspace behind.
 func runSandbox(cfg *Config, stderr io.Writer) (int, error) {
+	if cfg.MXC {
+		// MXC is a different backend, not a layer on the token/ACL one. Branch
+		// before warnings, token work, temp creation or the SID cache.
+		return runMXCSandbox(cfg, stderr)
+	}
+
 	logf := func(format string, a ...any) { fmt.Fprintf(stderr, format+"\n", a...) }
 
 	for _, w := range cfg.Warnings {

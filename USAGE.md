@@ -25,26 +25,29 @@ If the child tries to write outside the granted folders it gets
 
 | Flag | Meaning |
 | --- | --- |
-| `-path <p>` | Sandbox path, directory or file. Repeatable; duplicates and nested duplicates are dropped. |
+| `-path <p>` | Sandbox path, directory or file. Repeatable; duplicates and nested duplicates are dropped. In MXC mode these are read-write grants. |
+| `-readpath <p>` | Read-only MXC path grant, directory or file. Repeatable. Requires `-mxc`; see [The MXC backend](#the-mxc-backend). |
+| `-mxc` | Use the MXC ProcessContainer backend instead of the token/label/ACL backend. Boolean, no path value. See [The MXC backend](#the-mxc-backend). |
 | `-exec <program>` | Program to run inside the sandbox. Required unless the config file names it. |
 | `-args "<cmdline>"` | Arguments for the program, split with the same rules the C runtime and `CommandLineToArgvW` use. Positional arguments after the flags are appended to it. |
 | `-config <file>` | JSON config file; explicit flags override it. |
-| `-cwd <dir>` | Working directory. Defaults to the first directory path. |
-| `-integrity <level>` | Integrity level of the **child process**: `medium` (default), `low`, `high`. |
-| `-label <level>` | Integrity label written onto the **paths**: `none` (default), `medium`, `low`, `high`. `low` also installs the write allowlist, `medium` removes it again. |
-| `-stdio <mode>` | `auto` (default), `inherit` or `pipe`. |
-| `-temp <dir>` | Use this directory as the child's `TEMP`/`TMP` instead of a generated one. A directory you name is reused and never deleted. |
-| `-recursive` | Force each directory root's label/ACL to be rewritten so Windows re-propagates inheritance over the existing children, even when the root already looks provisioned. This is the repair mode; it does not make `sbxshell` walk the children. |
-| `-sidcache <file>` | Where the path → capability SID map is stored. See [The SID cache](#the-sid-cache). |
-| `-restore <file>` | Standalone action: remove every capability grant recorded in that SID cache JSON, restore the Medium label, and drop the cleaned entries from the file. Needs no `-exec` or `-path`. See [Restoring from a SID cache](#restoring-from-a-sid-cache). |
-| `-dry-run` | Print the plan; change nothing, launch nothing. |
+| `-cwd <dir>` | Working directory. Defaults to the first directory path. MXC mode requires it to be inside a grant. |
+| `-integrity <level>` | Integrity level of the **child process**: `medium` (default), `low`, `high`. MXC mode accepts only `medium`. |
+| `-label <level>` | Integrity label written onto the **paths**: `none` (default), `medium`, `low`, `high`. `low` also installs the write allowlist, `medium` removes it again. MXC mode accepts only `none`. |
+| `-stdio <mode>` | `auto` (default), `inherit` or `pipe`. MXC mode accepts `pipe` (or `auto` without a console); `inherit` is refused. |
+| `-temp <dir>` | Use this directory as the child's `TEMP`/`TMP` instead of a generated one. A directory you name is reused and never deleted. Not allowed with `-mxc`; MXC supplies its container profile. |
+| `-recursive` | Force each directory root's label/ACL to be rewritten so Windows re-propagates inheritance over the existing children, even when the root already looks provisioned. This is the repair mode; it does not make `sbxshell` walk the children. Not allowed with `-mxc`. |
+| `-sidcache <file>` | Where the path → capability SID map is stored. See [The SID cache](#the-sid-cache). Not allowed with `-mxc`. |
+| `-restore <file>` | Standalone action: remove every capability grant recorded in that SID cache JSON, restore the Medium label, and drop the cleaned entries from the file. Needs no `-exec` or `-path`. Cannot be combined with `-mxc`. See [Restoring from a SID cache](#restoring-from-a-sid-cache). |
+| `-dry-run` | Print the plan; change nothing, launch nothing. In MXC mode this runs local validation plus the MXC host-support probe, and never spawns a child. |
 | `-verbose` | Report the child's exit code after it ends. |
 | `-version` | Print `sbxshell <version>` and exit `0`. |
 | `-help` | Print the version and the usage text to stdout, exit `0`. `-h` and `--help` do the same. |
 | `-license` | Print the version and the full license text to stdout, exit `0`. |
 
 Flags are standard Go `flag` syntax: `-flag value` or `-flag=value`; a flag that
-takes a value must not be given twice unless it is `-path`.
+takes a value must not be given twice unless it is `-path` or `-readpath`.
+`-mxc` is a boolean and takes no path value: use `-path` or `-readpath`.
 
 `-help`, `-license` and `-version` are **information flags**: each prints and
 exits `0` before anything else happens. No config is loaded, no path is touched,
@@ -94,6 +97,10 @@ sbxshell -path "D:\work" -integrity low -label low -exec cmd.exe /c echo hi
 sbxshell -path "D:\repo\proj" -cwd "D:\repo\proj\src" `
          -integrity low -label low -exec msbuild.exe -args "proj.sln /t:Build"
 
+# MXC ProcessContainer: read-write work, read-only reference
+sbxshell -mxc -path "D:\work" -readpath "C:\Users\you\reference" `
+         -cwd "D:\work" -stdio pipe -exec cmd.exe -args "/c dir"
+
 # See what would happen, without touching anything
 sbxshell -path "D:\work" -integrity low -label low -exec cmd.exe -dry-run
 
@@ -136,8 +143,9 @@ A rerun on an already-provisioned folder prints `paths     : already labeled low
 | --- | --- |
 | `0` | The child exited `0`, or an information flag (`-help`, `-license`, `-version`) was used and nothing ran. |
 | *n* | The child's own exit code. |
-| `1` | `sbxshell` itself failed — bad token, denied label, unusable cache, or an entry `-restore` could not clean. The child was not started. |
-| `2` | Usage error: unknown flag, missing `-exec`, missing `-restore` path, invalid level. |
+| `1` | `sbxshell` itself failed — bad token, denied label, unusable cache, MXC load/probe/spawn/relay/cleanup failure, or an entry `-restore` could not clean. |
+| `2` | Usage error: unknown flag, missing `-exec`, missing `-restore` path, invalid level, an MXC conflict, or an invalid MXC path/environment. |
+| `130` | An explicit MXC cancellation (Ctrl+C or signal); sbxshell killed the MXC child and cleaned up. |
 
 ## Configuration file
 
@@ -146,7 +154,9 @@ A rerun on an already-provisioned folder prints `paths     : already labeled low
   "exec": "cmd.exe",
   "args": ["/k"],
   "paths": ["D:\\work\\scratch"],
+  "read_paths": [],
   "cwd": "D:\\work\\scratch",
+  "mxc": false,
   "integrity": "low",
   "stdio": "auto",
   "recursive": false,
@@ -175,6 +185,10 @@ Every field is optional, and unknown fields are rejected so a typo fails loudly
 instead of being ignored. `integrity` is the child process level and
 `label.level` is the path label; they are independent, exactly like the flags.
 
+- `mxc` selects the MXC ProcessContainer backend. `read_paths` are read-only
+  MXC grants; they are rejected when `mxc` is false. `-mxc=false` overrides
+  `"mxc": true`, and `-readpath` on the command line adds to `read_paths`. See
+  [The MXC backend](#the-mxc-backend).
 - `env.inherit` starts from your environment; `false` uses a minimal block
   (`PATH`, `SystemRoot`, `USERPROFILE`, …). `env.set` adds or overrides;
   `env.unset` removes, case-insensitively.
@@ -182,7 +196,9 @@ instead of being ignored. `integrity` is the child process level and
   **child's** level, points `TEMP`/`TMP` at it, and deletes it when `sbxshell`
   exits. Without this most Windows tools fail inside a sandbox, because the
   inherited temp directory is at a higher integrity level. A directory given
-  with `temp.dir` or `-temp` is reused and never deleted.
+  with `temp.dir` or `-temp` is reused and never deleted. MXC mode rejects both
+  an explicit directory and `temp.enabled: false`; the default-on setting is
+  accepted but not provisioned, because MXC supplies the only temp workspace.
 - `token.restricted_sids` adds a second access check: the child then additionally
   needs those SIDs for access. Empty by default because it breaks most programs.
   The write allowlist is separate and automatic: it uses the same mechanism
@@ -199,9 +215,120 @@ instead of being ignored. `integrity` is the child process level and
   confinement).
 - `sidcache` is the allowlist bookkeeping file; see below.
 
-Command-line flags win over the file. `-path` on the command line **adds to**
-the file's `paths` rather than replacing them, so a config file can carry the
-baseline grants and a one-off run can add a scratch folder on top.
+Command-line flags win over the file. `-path` and `-readpath` on the command
+line **add to** the file's `paths` and `read_paths` rather than replacing them,
+so a config file can carry the baseline grants and a one-off run can add a
+scratch folder on top. `-mxc=false` can turn off a file's `"mxc": true`.
+
+## The MXC backend
+
+`-mxc` runs the child under Microsoft Execution Containers' `processcontainer`
+tier instead of building a restricted token and writing ACLs/labels. The flag is
+boolean and takes no value. The config equivalent is `"mxc": true`;
+`-mxc=false` overrides `"mxc": true`. `-path` grants are read-write, repeatable
+`-readpath` grants (config `read_paths`) are read-only, and at least one grant
+of either kind is required. MXC mode needs a working directory inside a
+read-write or read-only grant: pass `-cwd`, or use a directory as the first
+`-path` so it becomes the default. Volume roots are refused for both kinds of
+grant; name a path below the root. `SYSTEMROOT` and `LOCALAPPDATA` must be
+present and nonempty in the effective child environment.
+
+### The DLL
+
+`mxc_ffi.dll` is the only MXC file needed for this mode. It is loaded
+dynamically: no CGo, no static MXC link, no `wxc-exec.exe`, no policy file and
+no base64 request. The lookup order is:
+
+1. the directory containing `sbxshell.exe`;
+2. `%SystemRoot%\System32`.
+
+`PATH`, the current directory and configured paths are never used. A file that
+exists beside sbxshell but cannot be loaded is a hard failure; sbxshell does not
+fall through to System32. The DLL must be exactly version `1.3.0`, match
+sbxshell's architecture, advertise the `processcontainer` backend and export the
+required functions. A missing or invalid DLL, missing export, unsupported host,
+or any MXC failure is fatal: there is no fallback to the ACL backend. The user
+supplies the DLL under its own license, and sbxshell does not bundle it.
+
+### What MXC mode does not do
+
+MXC mode creates no restricted token, DACL, ACE, integrity label, sbxshell
+private temp directory, SID cache or restore state. Settings that would imply
+that work are rejected rather than ignored:
+
+- `-label` other than `none`;
+- `-integrity` other than `medium`;
+- token restrictions (`token.restricted_sids`, `token.deny_only_sids`,
+  `token.sandbox_inert`, or `token.disable_max_privilege: false`);
+- `capability.enabled: false`;
+- `job.kill_on_exit: false`, because MXC always destroys the container on exit;
+- `-recursive`;
+- `-sidcache` or a configured `sidcache`;
+- `-restore` combined with `-mxc`;
+- `-temp`, `temp.dir`, or `temp.enabled: false`;
+- `env.set` or `env.unset` of `LOCALAPPDATA`, `TEMP` or `TMP`;
+- `-stdio inherit`, or `-stdio auto` when sbxshell has a console;
+- `-readpath` / `read_paths` without `-mxc`.
+
+MXC owns the child lifecycle: sbxshell uses MXC's kill/free operations rather
+than the ACL backend's job object.
+
+### The container profile
+
+The child's `%TEMP%`, `%TMP%` and `%LOCALAPPDATA%` point at the implicit MXC
+container profile, not at the host values. That profile, including its `Temp`
+directory, is writable without an explicit `-path` grant; MXC creates and
+removes it, and sbxshell does not create, label or clean it. The host's original
+temp and local-app-data directories are not visible inside the container unless
+they are named as grants. `-dry-run` and the summary show the explicit grants
+only.
+
+### Request, network and UI posture
+
+The request uses schema `1.0.0` with `containment: "processcontainer"`,
+`destroyOnExit: true`, `preservePolicy: false`, an explicit cwd, the effective
+child environment with `inheritDefaultEnv: false`, no timeout, and exactly the
+read-write and read-only grants as `filesystem` paths. There is no sbxshell temp
+grant and no `deniedPaths`.
+
+Network egress, ingress and host loopback are requested as `allow`; UI
+restrictions are disabled, clipboard is `all`, injection is enabled, and the
+process container requests the `internetClient` and
+`privateNetworkClientServer` capabilities. These values are fixed in this cut;
+there are no MXC-specific flags or config fields for them. A host that cannot
+enforce this posture fails the host-support probe.
+
+### Stdio, exit status and dry run
+
+This cut is non-interactive. It spawns with pipe stdio and relays stdin, stdout
+and stderr concurrently, so a child that writes large amounts to both streams
+does not deadlock. The FFI PTY path and console inheritance are not available.
+A normal child exit propagates its exit code exactly; an explicit cancellation
+returns `130`, and a relay or cleanup failure returns nonzero. MXC's internal
+`-1` for a killed child is not passed through as the shell's exit code.
+
+`-dry-run` loads and checks the DLL, performs the MXC host-support probe on the
+same request bytes a real spawn would use, prints the resolved DLL path and
+version, and never spawns a child. It says explicitly that this is preflight plus
+host support, not a guarantee that MXC will accept every policy detail at spawn
+time.
+
+The summary printed before launch identifies the backend and the DLL:
+
+```
+sbxshell 0.2.0
+  exec      : cmd.exe
+  args      : /c dir
+  cwd       : D:\work
+  backend   : MXC ProcessContainer
+  dll       : C:\Program Files\sbxshell\mxc_ffi.dll
+  version   : 1.3.0
+  support   : base-container
+  stdio     : pipe
+  hardening : none: no restricted token, DACL, label, sbxshell temp or SID cache
+  rw paths  : D:\work
+  ro paths  : none
+```
 
 ## The SID cache
 
@@ -323,7 +450,8 @@ withholds — and `sbxshell` refuses to relabel a path it cannot verify.
 
 ### `create temp dir ... Access is denied`
 
-The child gets a private `TEMP`/`TMP`. `sbxshell` tries `%TEMP%` first, then
+On the default ACL backend, the child gets a private `TEMP`/`TMP`. `sbxshell`
+tries `%TEMP%` first, then
 `%LOCALAPPDATA%\Temp`, and — when the process itself runs below Medium — the
 folder the executable sits in, which is the one Low location such a process may
 still be able to write. Whichever candidate works is used; if all of them are
@@ -355,12 +483,29 @@ so: the child can only write to objects that are already Low. Either add
 
 ### A write succeeds that you expected to fail
 
-The allowlist covers only the paths you granted — a granted folder is fully
-writable, including everything already inside it (that is the point). Also
-remember that only *writes* are checked: reads and network access are not
-confined.
+On the default ACL backend, the allowlist covers only the paths you granted — a
+granted folder is fully writable, including everything already inside it (that
+is the point). Also remember that only *writes* are checked: reads and network
+access are not confined there.
 
 ### The summary shows `already labeled low`
 
 Nothing was written; the object already matched. That is expected and is why
 reruns are cheap.
+
+### MXC: `mxc_ffi.dll` was not found or was rejected
+
+sbxshell looks beside `sbxshell.exe`, then in native `%SystemRoot%\System32`. If
+the app-local file exists but cannot be loaded, that is a hard failure; remove
+or replace it rather than expecting a System32 copy to be tried. Check the
+version (`1.3.0`), the architecture (amd64 or arm64 to match sbxshell), the
+`processcontainer` backend, and whether the file is a complete DLL. `-dry-run`
+prints the resolved path and version without spawning. MXC mode has no ACL
+fallback: a missing or invalid DLL is fatal, and no MXC binary is shipped with
+sbxshell.
+
+### `MXC mode cannot inherit the console`
+
+This cut is run-to-completion over pipes. Pass `-stdio pipe`; `-stdio auto` is
+also refused when sbxshell itself has a console. Interactive console and PTY
+support are not part of this backend yet.

@@ -13,6 +13,10 @@ hypervisor, container, driver or elevation. You keep full read access to the
 machine; anything that tries to write outside the granted folders gets
 `Access is denied` — including into *other* sandboxed folders.
 
+That describes the default backend. An optional `-mxc` backend delegates to
+Microsoft Execution Containers' ProcessContainer instead; it is a separate
+mechanism with its own grants and read allowlist, described below.
+
 ```powershell
 sbxshell -path "D:\work\scratch" -integrity low -label low -exec cmd.exe
 ```
@@ -26,16 +30,18 @@ must not write outside this folder.*
 
 `sbxshell` enforces exactly that, using mechanisms Windows already ships:
 
-- **No VM, no container, no driver.** Nothing to install, nothing to boot. The
-  sandbox is a process, created in milliseconds.
+- **No VM, no driver, and (on the default backend) no container.** Nothing to
+  install, nothing to boot. The default sandbox is a process, created in
+  milliseconds. The opt-in MXC backend uses a ProcessContainer instead.
 - **No elevation and no admin rights.** The token is derived from your own, so
   an ordinary user can use it.
 - **No CGo and one dependency** (`golang.org/x/sys/windows`); the binary is a
   single `.exe`.
 - **Any program works.** `cmd.exe`, PowerShell, `node`, `msbuild`, a test
   runner — anything that is a process.
-- **Read access is unmodified.** Compilers and tools keep working: only writes
-  are confined.
+- **Read access is unmodified on the default backend.** Compilers and tools keep
+  working: only writes are confined. The MXC backend adds a read allowlist
+  (`-readpath`).
 - **Per-run and per-folder.** Grant three folders for one command, and the next
   command gets a different set. Nothing is baked into an image.
 
@@ -97,6 +103,9 @@ same account also needs SFTP, give it a separate one: `ForceCommand` applies to
 the whole session, subsystem requests included.
 
 ## How it works
+
+This section describes the default ACL backend. The optional MXC backend does no
+token, DACL or label work and is covered under "Optional MXC backend".
 
 1. `OpenProcessToken` opens your process token, and `CreateRestrictedToken`
    derives a restricted copy of it (`DISABLE_MAX_PRIVILEGE` by default).
@@ -185,24 +194,76 @@ Details — the SID cache and its fallback locations, the `-recursive` forced
 re-propagation, and how to undo all of this (including `-restore <cache.json>`,
 a bulk undo driven by a SID cache file) — are in **[USAGE.md](USAGE.md)**.
 
+## Optional MXC backend
+
+`-mxc` selects Microsoft Execution Containers' ProcessContainer instead of the
+token/label/ACL backend. It is a boolean flag with no path argument; the config
+file equivalent is `"mxc": true`, and `-mxc=false` overrides it. `-path` entries
+become read-write grants and repeatable `-readpath` entries (or `read_paths` in
+the config) are read-only grants. MXC adds its own baseline for Windows system
+locations and its container profile.
+
+MXC mode creates **no restricted token, DACL, ACE, integrity label, sbxshell
+private temp directory, SID cache or restore state**. The ACL-specific settings
+are rejected instead of being silently ignored: a non-`none` label, a token
+integrity other than `medium`, token restrictions, `-recursive`, `-sidcache`,
+`-restore`, a disabled capability allowlist, a disabled job kill-on-exit, an
+explicit temp directory or disabled temp, environment settings for
+`LOCALAPPDATA`/`TEMP`/`TMP`, and console-inherit stdio (or `-stdio auto` when
+sbxshell has a console). The first cut is non-interactive: use
+`-stdio pipe`, or `auto` when there is no console. Console inheritance and the
+FFI PTY path are not part of this cut.
+
+`mxc_ffi.dll` is loaded dynamically from beside `sbxshell.exe` first, then from
+`%SystemRoot%\System32`; the search does not use `PATH`, the current directory
+or a configured path. A file that exists beside sbxshell but cannot be loaded is
+a hard failure and does not fall through to System32. The DLL must be exactly
+version `1.3.0`, match sbxshell's architecture, advertise the `processcontainer`
+backend and export the required functions. A missing or wrong DLL, missing
+export, unsupported host, or any MXC failure is fatal; sbxshell never falls back
+to the ACL backend. The first cut uses no CGo, no static MXC link, no
+`wxc-exec.exe`, no policy file and no base64 request. The user supplies the DLL
+under its own license, and sbxshell does not bundle it.
+
+The child's `%TEMP%`, `%TMP%` and `%LOCALAPPDATA%` point at the implicit MXC
+container profile, not at the host values. That profile is writable without an
+explicit grant and is owned by MXC; sbxshell does not create, label or clean it.
+The user's original temp or local-app-data directories are not available unless
+they are named as grants. The request keeps the same network and UI posture as
+the default backend: egress, ingress and host loopback are allowed, UI
+restrictions are off, clipboard is `all`, injection is enabled, and the process
+container requests `internetClient` and `privateNetworkClientServer`. There are
+no MXC-specific knobs for those values in this cut.
+
+`-dry-run` performs local validation, loads and checks the DLL, and runs the MXC
+host-support probe, but never spawns a child. It prints the resolved DLL path and
+version and says explicitly that this is preflight plus host support, not a
+guarantee that MXC will accept every policy detail at spawn time. A normal run
+propagates the child's exit code exactly; explicit cancellation returns `130`,
+and an MXC load, probe, spawn, relay or cleanup failure returns nonzero.
+
 ## What this is not
 
-- **Not a security boundary against hostile code.** The child runs with your
-  identity and reads everything you can read. The label and the allowlist stop
-  accidental and naive writes, not a determined attacker: kernel or
-  broker-service bugs are out of scope, and code that can convince *you* to run
-  something else is not addressed at all. Treat it as a guardrail, not a jail.
-- **Not read-confidential.** Only writes take the restricting-SID pass, so a
-  sandboxed child can still read another sandbox's files. It cannot modify them.
+- **Not a security boundary against hostile code.** On the default ACL backend
+  the child runs with your identity and reads everything you can read. The label
+  and the allowlist stop accidental and naive writes, not a determined attacker:
+  kernel or broker-service bugs are out of scope, and code that can convince
+  *you* to run something else is not addressed at all. Treat it as a guardrail,
+  not a jail. The MXC backend adds a read allowlist and container isolation, but
+  MXC is a separate runtime outside sbxshell's control.
+- **Not read-confidential on the default backend.** Only writes take the
+  restricting-SID pass, so a sandboxed child can still read another sandbox's
+  files. It cannot modify them. The MXC backend's read allowlist is separate.
 - **Not a promise about protected children.** Granting a directory relies on
   Windows inheritance. A child with a protected DACL or inheritance disabled
   keeps its descriptor and does not receive the capability ACE or Low label;
   a normal grant does not walk descendants to detect that case.
 - **Not an elevation helper.** `-exec` runs as you; there is no "run as
   administrator" path, and `high` is only for the SYSTEM case.
-- **Not a network or registry sandbox.** Integrity labels apply to securable
-  objects; a Low process is not stopped from using the network, and registry
-  keys are usually unlabeled, so they are not a barrier either.
+- **Not a network or registry sandbox on the default backend.** Integrity labels
+  apply to securable objects; a Low process is not stopped from using the
+  network, and registry keys are usually unlabeled, so they are not a barrier
+  either. The MXC backend's network posture is described above.
 
 ## Requirements and build
 
@@ -216,8 +277,10 @@ go build -o "$env:LOCALAPPDATA\Programs\sbxshell.exe" .
 ```
 
 Prebuilt binaries for **windows/amd64** and **windows/arm64** are attached to
-every GitHub release, together with a `SHA256SUMS.txt`. The version is never
-edited by hand: the git tag is the version. Since Go 1.24 the go command derives
+every GitHub release, together with a `SHA256SUMS.txt`. Running `-mxc`
+additionally needs a matching user-supplied `mxc_ffi.dll` version `1.3.0`; the
+DLL is not built or bundled by sbxshell. The version is never edited by hand:
+the git tag is the version. Since Go 1.24 the go command derives
 the main module's version from the tag and commit by itself, so a plain build on
 a clean, tagged commit reports `0.1.0`, uncommitted changes report
 `0.1.0+dirty`, and a commit past the tag reports a Go pseudo-version such as
@@ -251,6 +314,17 @@ token, because a sandboxed process cannot write labels:
 $env:SBXSHELL_E2E = "1"
 go test -run TestE2E -v .
 ```
+
+The optional MXC checks need a directory containing the 1.3.0 `mxc_ffi.dll`;
+they copy that DLL beside a freshly built binary and drive the real backend:
+
+```powershell
+$env:SBXSHELL_MXC_DIR = "C:\path\to\mxc-1.3.0\x64"
+go test -run TestMXCE2E -v .
+```
+
+They are skipped when `SBXSHELL_MXC_DIR` is unset, and with `-short`. No MXC
+binary is stored in the repository.
 
 ## License
 
@@ -306,3 +380,5 @@ learn from, but commercial use is granted by revenue rather than to the world.
 | `env.go` | Child environment block. |
 | `launch.go` | `CreateProcessAsUser` via `SysProcAttr.Token`, stdio modes. |
 | `job.go` | Kill-on-close job object for the child tree. |
+| `mxc_windows.go` | MXC request builder, summary, pipe relays, cancellation and cleanup. |
+| `mxc_ffi_windows.go` | No-CGo `mxc_ffi.dll` loader and 1.3.0 FFI bindings. |

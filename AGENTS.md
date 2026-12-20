@@ -10,6 +10,13 @@ sbxshell -config config.json -exec cmd.exe
 sbxshell -path "D:\some path with space\123" -path "D:\some\file.txt" -integrity low -label low -exec cmd.exe
 ```
 
+An opt-in `-mxc` backend uses Microsoft Execution Containers' ProcessContainer
+instead; it does not derive a restricted token or write ACLs/labels. The
+invariants below describe the default ACL backend unless a section says
+otherwise. MXC mode still stays no-CGo and does not shell out; it loads the
+user-supplied DLL in-process. Never bundle MXC or copy its DLL into the
+repository.
+
 `README.md` is the positioning and architecture overview, `USAGE.md` is the
 user-facing reference (flags, config schema, SID cache, undo, troubleshooting),
 `VERSIONING.md` explains how the git tag becomes the version, and `LICENSE.md`
@@ -75,10 +82,14 @@ $env:GOFLAGS  = "-mod=mod"
 | `env.go` | Child environment block. |
 | `launch.go` | `CreateProcessAsUser` via `SysProcAttr.Token`, stdio modes, Ctrl+C. |
 | `job.go` | Kill-on-close job object so no sandboxed process outlives `sbxshell`. |
+| `mxc_windows.go` | MXC ProcessContainer request, summary, pipe relays, cancellation and cleanup. |
+| `mxc_ffi_windows.go` | No-CGo `mxc_ffi.dll` loader and 1.3.0 FFI bindings. |
 | `assets/logo.svg` | The logo: a shell prompt on the dial of a riveted safe door. Hand-written vector, no text, no external refs. |
 | `assets/logo.png` | 512×512 raster of the same mark, transparent outside the tile. `README.md` shows this file. |
 | `main_test.go` | Unit tests: tokenizer, config merge/defaults/validation, guards, env, SDDL. |
 | `e2e_windows_test.go` | Real runs of a freshly built binary (needs `SBXSHELL_E2E=1`). |
+| `mxc_windows_test.go` | Unit tests for MXC config, request, loader, ABI and dry-run. |
+| `mxc_e2e_windows_test.go` | Real MXC runs (needs `SBXSHELL_MXC_DIR` with `mxc_ffi.dll` 1.3.0). |
 
 ### Logo
 
@@ -268,6 +279,21 @@ $env:SBXSHELL_E2E = "1"
 & D:\Programs\go\bin\go.exe test -run TestE2E -v .
 ```
 
+- The optional MXC end-to-end tests need a real `mxc_ffi.dll` 1.3.0 in a
+  directory named by `SBXSHELL_MXC_DIR`. They build `sbxshell.exe` into
+  `t.TempDir()`, copy the DLL beside it, and drive containment, read-only
+  grants, stdin/stdout/stderr streaming, container temp, kill/free, external
+  termination, signal cancellation, open-stdin exit, loopback posture and
+  no-ACL-fallback cases:
+
+```powershell
+$env:SBXSHELL_MXC_DIR = "C:\path\to\mxc-1.3.0\x64"
+& D:\Programs\go\bin\go.exe test -run TestMXCE2E -v .
+```
+
+- MXC tests are skipped without `SBXSHELL_MXC_DIR` and with `-short`, and are
+  not part of the CI e2e job. Never add MXC binaries to the repository; the test
+  copies the user-supplied DLL only into its throwaway directory.
 - Assertions stay **behavioural**: a write inside a sandboxed path succeeds, a
   write outside is denied, a read outside works, the exit code propagates, and
   the label read back is the expected SID. `-integrity` alone must leave the
@@ -303,7 +329,9 @@ $env:SBXSHELL_E2E = "1"
 ### Test scopes — how and where tests touch the disk
 
 Nothing in the test suite depends on machine state, and nothing outside a
-throwaway directory is modified on purpose.
+throwaway directory is modified on purpose, except the temporary MXC container
+profile that the MXC runtime creates under the real `%LOCALAPPDATA%` and removes
+itself.
 
 | Scope | Location | Created by | Removed by |
 | --- | --- | --- | --- |
@@ -312,6 +340,7 @@ throwaway directory is modified on purpose.
 | e2e workspaces | `<t.TempDir()>\box`, `\a`, `\b`, `\file.txt`, `\outside` | the test | automatically |
 | e2e allowlist cache | `<t.TempDir()>\SIDCache.json`, passed as `-sidcache` | `sbxshell` | automatically |
 | child temp dir | `%TEMP%\sbxshell-<random>` | `sbxshell` at launch | `sbxshell` on exit |
+| MXC container profile | `%LOCALAPPDATA%\Packages\sandbox.<guid>\AC` and its `Temp` | MXC | MXC when the container exits |
 | default allowlist cache | `%ProgramData%\sbxshell\SIDCache.json` | `sbxshell`, **only** when `-sidcache` is omitted | never — delete by hand |
 | cache fallback | `<workdir>\.sbxshell-SIDCache.json` | `sbxshell` when ProgramData is unusable | never — delete by hand |
 | manual scratch tree | `.\.sbxtest\` | you | you (gitignored) |
@@ -319,9 +348,11 @@ throwaway directory is modified on purpose.
 
 Rules that keep this true:
 
-1. **Every e2e run passes an explicit `-sidcache` under `t.TempDir()`.** That is
-   what keeps a test run from touching the machine-wide cache and from leaving
-   capability ACEs keyed to an identity nobody remembers.
+1. **Every ACL e2e run passes an explicit `-sidcache` under `t.TempDir()`.**
+   That is what keeps a test run from touching the machine-wide cache and from
+   leaving capability ACEs keyed to an identity nobody remembers. MXC e2e runs
+   must not pass a `-sidcache`; they assert that no cache, ACL, label or
+   sbxshell temp appears.
 2. The cache-fallback tests are the only ones that exercise the default
    location, and they never touch the real one: `t.Setenv("ProgramData", <file
    path>)` makes it unusable, and `t.Chdir(t.TempDir())` gives the fallback a
