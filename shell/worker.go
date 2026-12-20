@@ -26,6 +26,7 @@ func RunWorker(args []string) int {
 	}
 	fw := NewFramedWriter(os.Stderr)
 	sess := newWorkerSession(args[1], cwd, os.Environ(), errorLevel)
+	sess.stdin = os.Stdin
 	sess.stdout = os.Stdout
 	sess.stderr = fw
 	sess.runLine(args[3])

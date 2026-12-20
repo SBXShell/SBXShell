@@ -95,7 +95,7 @@ func TestShellMXCE2EBannerOff(t *testing.T) {
 	assertNoACLState(t, work, tempBase)
 }
 
-func TestShellMXCE2EExternalArgsStdinAndPipeline(t *testing.T) {
+func TestShellMXCE2EExternalArgsAndPipeline(t *testing.T) {
 	exe, _ := mxcE2EExe(t)
 	helper := buildMXCProbeHelper(t)
 	box := t.TempDir()
@@ -104,7 +104,6 @@ func TestShellMXCE2EExternalArgsStdinAndPipeline(t *testing.T) {
 
 	input := strings.Join([]string{
 		`mxcprobe.exe args "hello world" a^&b "a|b" plain`,
-		`mxcprobe.exe echo`,
 		`cmd.exe /c echo piped | cmd.exe /c findstr piped`,
 		`exit 0`,
 	}, "\n") + "\n"
@@ -113,7 +112,37 @@ func TestShellMXCE2EExternalArgsStdinAndPipeline(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
 	}
-	for _, want := range []string{"<hello world>", "<a&b>", "<a|b>", "<plain>", "STDIN_EOF"} {
+	for _, want := range []string{"<hello world>", "<a&b>", "<a|b>", "<plain>"} {
+		if !strings.Contains(stdout, want) {
+			t.Fatalf("stdout missing %q:\n%s", want, stdout)
+		}
+	}
+	if !strings.Contains(stdout, "piped") {
+		t.Fatalf("pipeline output missing:\n%s", stdout)
+	}
+	if strings.Contains(stderr, "sbxshell:") {
+		t.Fatalf("unexpected shell error:\n%s", stderr)
+	}
+	assertNoACLState(t, work, tempBase)
+}
+
+func TestShellMXCE2EChildReadsShellStdin(t *testing.T) {
+	exe, _ := mxcE2EExe(t)
+	helper := buildMXCProbeHelper(t)
+	box := t.TempDir()
+	copyFile(t, helper, filepath.Join(box, "mxcprobe.exe"))
+	work, tempBase := shellMXCWorkdirs(t)
+
+	// The child reads the shell's remaining stdin until EOF. A later line that
+	// would change the shell's exit code proves the line went to the child, not
+	// to the shell.
+	input := "mxcprobe.exe echo\nhello-from-stdin\nexit 42\n"
+	stdout, stderr, code := runSbxStreams(t, exe, strings.NewReader(input),
+		shellMXCArgs(box, "pipe", "-shell-banner=false")...)
+	if code != 0 {
+		t.Fatalf("exit code = %d, want 0\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	for _, want := range []string{"hello-from-stdin", "exit 42", "STDIN_EOF"} {
 		if !strings.Contains(stdout, want) {
 			t.Fatalf("stdout missing %q:\n%s", want, stdout)
 		}
@@ -121,8 +150,25 @@ func TestShellMXCE2EExternalArgsStdinAndPipeline(t *testing.T) {
 	if !strings.Contains(stderr, "STDIN_EOF") {
 		t.Fatalf("child stderr was not forwarded:\n%s", stderr)
 	}
-	if !strings.Contains(stdout, "piped") {
-		t.Fatalf("pipeline output missing:\n%s", stdout)
+	if strings.Contains(stderr, "sbxshell:") {
+		t.Fatalf("unexpected shell error:\n%s", stderr)
+	}
+	assertNoACLState(t, work, tempBase)
+}
+
+func TestShellMXCE2EBareCmdUsesShellStdin(t *testing.T) {
+	exe, _ := mxcE2EExe(t)
+	box := t.TempDir()
+	work, tempBase := shellMXCWorkdirs(t)
+
+	input := "cmd.exe\r\necho CMD_CHILD_OK\r\nexit 7\r\n"
+	stdout, stderr, code := runSbxStreams(t, exe, strings.NewReader(input),
+		shellMXCArgs(box, "pipe", "-shell-banner=false")...)
+	if code != 7 {
+		t.Fatalf("exit code = %d, want 7\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "CMD_CHILD_OK") {
+		t.Fatalf("bare cmd.exe did not read the shell's stdin:\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
 	}
 	if strings.Contains(stderr, "sbxshell:") {
 		t.Fatalf("unexpected shell error:\n%s", stderr)

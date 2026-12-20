@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"strings"
 	"testing"
 )
@@ -256,5 +257,30 @@ func TestRunREPLExitRequestedAndEmptyInput(t *testing.T) {
 	}
 	if len(emptyRunner.calls) != 0 {
 		t.Fatalf("empty lines executed %d commands", len(emptyRunner.calls))
+	}
+}
+
+type countingReader struct {
+	r io.Reader
+	n int
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += n
+	return n, err
+}
+
+func TestReadLineNoAheadDoesNotReadPastNewline(t *testing.T) {
+	src := &countingReader{r: strings.NewReader("first\nsecond\n")}
+	line, err := readLineNoAhead(src)
+	if err != nil {
+		t.Fatalf("readLineNoAhead: %v", err)
+	}
+	if line != "first\n" {
+		t.Fatalf("line = %q, want %q", line, "first\n")
+	}
+	if src.n != len("first\n") {
+		t.Fatalf("read %d bytes, want %d; the reader consumed past the newline", src.n, len("first\n"))
 	}
 }

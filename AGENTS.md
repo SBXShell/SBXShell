@@ -94,7 +94,10 @@ Pop-Location
 | `job.go` | Kill-on-close job object so no sandboxed process outlives `sbxshell`. |
 | `mxc_windows.go` | MXC ProcessContainer request, summary, pipe relays, cancellation and cleanup. |
 | `mxc_ffi_windows.go` | No-CGo `mxc_ffi.dll` loader and 1.3.0 FFI bindings. |
+| `mxc_inherit_windows.go` | Hidden helper that launches one MXC shell worker with inherited stdio, so the host can own both ends of the worker's stdin pipe. |
 | `shell_runner_windows.go` | Host side of `-exec :shell:`: one worker container per line, state validation, hint diagnostics and capture reporting. |
+| `shell_input_windows.go` | Host stdin pump and per-command forwarder; recovers unread worker-pipe bytes after each command. |
+| `shell_worker_exec_windows.go` | Host-side per-line helper launch, pipe ownership, output relays, cancellation and helper-result handling. |
 | `shell_capture_windows.go` | Transient MXC capture-denial report parser, filtering, caps and cleanup. No capture file survives a command line. |
 | `shell/` | Nested `sbxshell/shell` module: cmd-compatible parser, builtins, external process launch, framed worker state and REPL. It has no MXC import. |
 | `assets/logo.svg` | The logo: a shell prompt on the dial of a riveted safe door. Hand-written vector, no text, no external refs. |
@@ -104,7 +107,7 @@ Pop-Location
 | `mxc_windows_test.go` | Unit tests for MXC config, request, loader, ABI and dry-run. |
 | `mxc_e2e_windows_test.go` | Real MXC runs (needs `SBXSHELL_MXC_DIR` with `mxc_ffi.dll` 1.3.0). |
 | `shell_capture_windows_test.go` | Unit tests for capture metadata parsing, filtering, caps and cleanup. |
-| `shell_mxc_e2e_windows_test.go` | Real MXC `:shell:` runs: state, banner, args, pipelines, batch rejection, hint/capture diagnostics and signal cancellation. |
+| `shell_mxc_e2e_windows_test.go` | Real MXC `:shell:` runs: state, banner, args, pipelines, interactive stdin (including a bare `cmd.exe`), batch rejection, hint/capture diagnostics and signal cancellation. |
 | `shell/*_test.go` | Unit tests for the shell module's parser, state frames, builtins, help and REPL. |
 
 ### Logo
@@ -247,6 +250,16 @@ shows up in a clone and on GitHub without any CDN.
     and removes the actionable file, verbose sibling and ETL before the next
     prompt. A failed cleanup is reported, not hidden. Recorded denials are
     evidence of access checks, not proof that they caused a later exit code.
+20. **In `:shell:`, a child's stdin is the shell's stdin, not EOF.** MXC's pipe
+    spawn gives the host only the write end of the worker's stdin pipe, so the
+    worker is launched through the hidden helper with inherited stdio and the
+    host keeps a copy of the read end. The host REPL must read command lines
+    without read-ahead, and after each worker exits the host must stop the
+    forwarder, drain the read end, and restore unread bytes before future
+    command lines. A child that does not read stdin must not consume later
+    commands. The child sees a pipe, not a console: MXC container processes are
+    not attached to the host console, so console inheritance and console-only
+    programs remain unsupported.
 
 ## Windows API notes (hard-won, keep them)
 
@@ -322,8 +335,9 @@ $env:SBXSHELL_E2E = "1"
   kill/free, external termination, signal cancellation, open-stdin exit,
   loopback posture and no-ACL-fallback cases. The `TestShellMXCE2E` cases add
   `:shell:` state and banner checks, external argument fidelity, pipelines,
-  batch rejection, hint/capture diagnostics, unsupported-object reporting and
-  Ctrl+Break cancellation:
+  interactive child stdin (a child reading the shell's stdin, a bare `cmd.exe`,
+  and recovery when a child does not read), batch rejection, hint/capture
+  diagnostics, unsupported-object reporting and Ctrl+Break cancellation:
 
 ```powershell
 $env:SBXSHELL_MXC_DIR = "C:\path\to\mxc-1.3.0\x64"
@@ -379,6 +393,7 @@ itself.
 | e2e workspaces | `<t.TempDir()>\box`, `\a`, `\b`, `\file.txt`, `\outside` | the test | automatically |
 | e2e allowlist cache | `<t.TempDir()>\SIDCache.json`, passed as `-sidcache` | `sbxshell` | automatically |
 | child temp dir | `%TEMP%\sbxshell-<random>` | `sbxshell` at launch | `sbxshell` on exit |
+| shell helper request | `%TEMP%\sbxshell-mxc-request-<random>.json` | `sbxshell`, one per `:shell:` command line | `sbxshell` after the helper exits |
 | MXC container profile | `%LOCALAPPDATA%\Packages\sandbox.<guid>\AC` and its `Temp` | MXC | MXC when the container exits |
 | default allowlist cache | `%ProgramData%\sbxshell\SIDCache.json` | `sbxshell`, **only** when `-sidcache` is omitted | never — delete by hand |
 | cache fallback | `<workdir>\.sbxshell-SIDCache.json` | `sbxshell` when ProgramData is unusable | never — delete by hand |

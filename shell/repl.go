@@ -1,7 +1,6 @@
 package shell
 
 import (
-	"bufio"
 	"context"
 	"fmt"
 	"io"
@@ -58,14 +57,13 @@ func RunREPL(ctx context.Context, runner Runner, opts ReplOptions) (int, error) 
 		}
 	}
 
-	reader := bufio.NewReader(in)
 	for {
 		if opts.Interactive {
 			if _, err := fmt.Fprintf(out, "sbxshell %s> ", state.Cwd); err != nil {
 				return state.ErrorLevel, err
 			}
 		}
-		line, readErr := reader.ReadString('\n')
+		line, readErr := readLineNoAhead(in)
 		if readErr != nil && len(line) == 0 {
 			if readErr == io.EOF {
 				return state.ErrorLevel, nil
@@ -152,6 +150,30 @@ func RunREPL(ctx context.Context, runner Runner, opts ReplOptions) (int, error) 
 		}
 		if readErr != nil {
 			return state.ErrorLevel, readErr
+		}
+	}
+}
+
+// readLineNoAhead reads through the next newline one byte at a time. The host
+// shell shares its input stream with external children, so bytes after the
+// command line must stay available to the child rather than sitting in a
+// private read-ahead buffer.
+func readLineNoAhead(r io.Reader) (string, error) {
+	var b strings.Builder
+	var one [1]byte
+	for {
+		n, err := r.Read(one[:])
+		if n > 0 {
+			b.WriteByte(one[0])
+			if one[0] == '\n' {
+				return b.String(), nil
+			}
+		}
+		if err != nil {
+			return b.String(), err
+		}
+		if n == 0 {
+			return b.String(), io.ErrNoProgress
 		}
 	}
 }

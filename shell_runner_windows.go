@@ -43,6 +43,7 @@ type mxcShellRunner struct {
 	worker string
 	stdout io.Writer
 	stderr io.Writer
+	input  *shellInputPump
 }
 
 const shellStderrTail = 64 * 1024
@@ -134,18 +135,12 @@ func (r *mxcShellRunner) Run(ctx context.Context, req shell.Request) (shell.Resu
 	if capture != nil {
 		meta = &mxcExitMetadata{}
 	}
-	code, err := launchMXCWith(r.rt, request, mxcLaunchOptions{
-		stdin:            nil,
-		stdout:           r.stdout,
-		stderr:           dec,
-		closeStdinOnStop: false,
-		metadata:         meta,
-	})
+	run, err := r.runWorkerContainer(ctx, request, dec, meta)
 	if err != nil {
 		capture.Finish(r.stderr, meta, 0, true)
 		return shell.Result{}, fmt.Errorf("shell worker: %w", err)
 	}
-	if code == mxcCancelledExitCode {
+	if run.interrupted {
 		capture.Finish(r.stderr, meta, 0, true)
 		return shell.Result{Interrupted: true}, nil
 	}
@@ -155,7 +150,7 @@ func (r *mxcShellRunner) Run(ctx context.Context, req shell.Request) (shell.Resu
 			decErr = fmt.Errorf("no STATE frame")
 		}
 		capture.Finish(r.stderr, meta, 0, true)
-		return shell.Result{}, fmt.Errorf("shell worker exited with code %d without a valid state: %w", code, decErr)
+		return shell.Result{}, fmt.Errorf("shell worker exited with code %d without a valid state: %w", run.exitCode, decErr)
 	}
 	state, err := shell.ApplyStateUpdate(req.Env, update)
 	if err != nil {
@@ -197,6 +192,9 @@ func runShellSandbox(cfg *Config, stdin io.Reader, stdout, stderr io.Writer) (in
 	}
 	if cfg.ShellDenials == "capture" && !lib.SupportsCaptureMetadata() {
 		return 1, fmt.Errorf("shell_denials \"capture\" needs the MXC extended-spawn, terminal-wait, output-metadata, and warnings exports; this runtime does not expose all of them. Use shell_denials \"hints\" or a compatible MXC runtime")
+	}
+	if !lib.SupportsExtendedSpawn() {
+		return 1, fmt.Errorf("the :shell: mode needs mxc_spawn_extended_json to hand the worker inherited pipes; this MXC runtime does not expose it")
 	}
 	worker, err := os.Executable()
 	if err != nil {
@@ -252,16 +250,21 @@ func runShellSandbox(cfg *Config, stdin io.Reader, stdout, stderr io.Writer) (in
 		logf("sbxshell: shell denial diagnostics: %s", denialsMode)
 	}
 
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	input := newShellInputPump(stdin)
 	runner := &mxcShellRunner{
 		cfg:    cfg,
 		rt:     lib,
 		worker: worker,
 		stdout: stdout,
 		stderr: stderr,
+		input:  input,
 	}
 	interactive := hasConsole() && hasConsoleOutput()
 	code, err := shell.RunREPL(context.Background(), runner, shell.ReplOptions{
-		In:          stdin,
+		In:          input,
 		Out:         stdout,
 		Err:         stderr,
 		Policy:      &shellPathPolicy{cfg: cfg},

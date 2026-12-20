@@ -24,6 +24,11 @@ const (
 	mxcCancelledExitCode = 130
 	mxcPollInterval      = 10 * time.Millisecond
 	mxcRelayBufferSize   = 64 * 1024
+
+	// mxc_spawn_extended_json stdio modes.
+	mxcSpawnStdioPipes   = 0
+	mxcSpawnStdioInherit = 1
+	mxcSpawnStdioMerged  = 2
 )
 
 // mxcRuntime is the part of the MXC FFI used by the launcher. Keeping it behind
@@ -35,10 +40,10 @@ type mxcRuntime interface {
 	Spawn(request []byte) (mxcChild, error)
 }
 
-// mxcExtendedSpawner is implemented by the FFI library when capture
-// diagnostics are available. The basic spawn path does not use it.
+// mxcExtendedSpawner is implemented by the FFI library when the extended spawn
+// export is available. Capture diagnostics and the interactive shell use it.
 type mxcExtendedSpawner interface {
-	SpawnExtended(request []byte) (mxcChild, error)
+	SpawnExtended(request []byte, stdio uint32) (mxcChild, error)
 }
 
 type mxcChild interface {
@@ -575,7 +580,7 @@ func launchMXCWith(rt mxcRuntime, request []byte, opts mxcLaunchOptions) (int, e
 		if !ok {
 			return 1, fmt.Errorf("MXC extended spawn is unavailable, so capture diagnostics cannot be enabled")
 		}
-		child, err = spawner.SpawnExtended(request)
+		child, err = spawner.SpawnExtended(request, mxcSpawnStdioPipes)
 	} else {
 		child, err = rt.Spawn(request)
 	}

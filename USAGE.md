@@ -333,12 +333,13 @@ enforce this posture fails the host-support probe.
 
 ### Stdio, exit status and dry run
 
-A normal MXC program is run-to-completion and is non-interactive. It spawns
-with pipe stdio and relays stdin, stdout and stderr concurrently, so a child
-that writes large amounts to both streams does not deadlock. The FFI PTY path
-and console inheritance are not available. The exception is
-`-exec :shell:`, which runs a command loop over the pipes and creates a fresh
-container for each command line; see
+A normal MXC program is run-to-completion and does not attach to the host
+console. It spawns with pipe stdio and relays stdin, stdout and stderr
+concurrently, so a child that writes large amounts to both streams does not
+deadlock. The FFI PTY path and console inheritance are not available. The
+exception is `-exec :shell:`, which runs a command loop over the pipes, creates
+a fresh container for each command line, and relays the host's stdin to that
+line's children through the worker's pipe; see
 [The self-contained shell](#the-self-contained-shell). A normal child exit
 propagates its exit code exactly; an explicit cancellation returns `130`, and
 a relay or cleanup failure returns nonzero. MXC's internal `-1` for a killed
@@ -386,6 +387,20 @@ streams drain. A worker crash, timeout, missing frame or invalid frame leaves
 the session state unchanged. Child stderr cannot forge state: only the worker's
 framed control records are `STATE`; child output is always `DATA`.
 
+The host also relays its own stdin. MXC's pipe mode gives the host only the
+write end of a child's stdin pipe, so the worker is started through a hidden
+helper with inherited stdio and the host keeps a copy of the read end. While a
+line runs, the host forwards buffered stdin into the worker, and external
+children inherit that pipe: a bare `cmd.exe` can read commands from it. After
+the worker exits the host recovers bytes still in the pipe and returns them to
+the shell, so a child that does not read stdin cannot consume later command
+lines. The child sees a pipe, not a console; MXC container processes are not
+attached to the host console, so console-only programs and console APIs remain
+unavailable. EOF on the host's stdin becomes EOF for the child. The per-line
+helper request and result are staged in a transient
+`%TEMP%\sbxshell-mxc-request-<random>.json` file that the host removes after the
+helper exits.
+
 State persists from line to line: cwd, environment variables and errorlevel.
 The session environment starts from the environment `sbxshell` passes into the
 container; MXC adds its own container values, and only the worker's non-MXC
@@ -423,8 +438,9 @@ direct `cmd` or `cmd.exe` invocation is allowed and is resolved from cwd/`PATH`,
 not `COMSPEC`. External processes are created with `CreateProcessW` using the
 resolved image and the expanded command line beginning with the command as
 typed, so arguments are not re-quoted through an argv array. A child's stdin is
-at EOF, and pipelines connect stages with pipes; interactive child input is not
-part of this version.
+the shell's stdin relayed through the worker's pipe, so interactive line input
+works and a bare `cmd.exe` is usable; the child still sees a pipe, not a
+console. Pipelines connect their stages with pipes.
 
 ### Errorlevel and exit
 
@@ -442,7 +458,9 @@ version has no delayed expansion, `%VAR%` substring or substitution forms,
 batch parameters, `if`, `for`, `call`, `goto`, labels, `setlocal`, `set /a`,
 `set /p`, `pushd`/`popd`, `start`, `pause`, or multi-line constructs. It is not
 a complete cmd or batch implementation; use `cmd /c …` when exact behavior is
-required.
+required. Children use pipe stdio, not a console, so console-only programs and
+programs that call console APIs directly do not work; a bare `cmd.exe` reads
+line input correctly.
 
 ### Startup help and denial diagnostics
 

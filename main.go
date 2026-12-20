@@ -58,7 +58,9 @@ func printUsage(fs *flag.FlagSet, w io.Writer) {
 	fmt.Fprint(w, "token/ACL backend. -path grants are read-write and -readpath grants are\n")
 	fmt.Fprint(w, "read-only. The mode loads mxc_ffi.dll version 1.3.0 from the executable's\n")
 	fmt.Fprint(w, "directory or native System32 and creates no token, DACL, label, sbxshell\n")
-	fmt.Fprint(w, "temp or SID cache. It is non-interactive: console-inherit stdio is refused.\n\n")
+	fmt.Fprint(w, "temp or SID cache. It uses pipe stdio only: console-inherit stdio is refused.\n")
+	fmt.Fprint(w, "With -exec :shell:, that pipe carries the shell's stdin to each line's\n")
+	fmt.Fprint(w, "children, including a bare cmd.exe.\n\n")
 	fmt.Fprint(w, "sbxshell -help prints this text, sbxshell -license prints the full license,\n")
 	fmt.Fprint(w, "sbxshell -version prints the version. None of them touches the sandbox.\n\n")
 	fmt.Fprint(w, "flags:\n")
@@ -121,6 +123,9 @@ func mxcFlagTakesValue(fs *flag.FlagSet, args []string) bool {
 func realMain(args []string, stdout, stderr io.Writer) int {
 	if len(args) > 0 && args[0] == shell.WorkerFlag {
 		return shell.RunWorker(args)
+	}
+	if len(args) > 0 && args[0] == mxcInheritHelperFlag {
+		return runMXCInheritHelper(args)
 	}
 	fs := flag.NewFlagSet("sbxshell", flag.ContinueOnError)
 	fs.SetOutput(stderr)

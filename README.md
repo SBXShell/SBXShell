@@ -222,11 +222,12 @@ integrity other than `medium`, token restrictions, `-recursive`, `-sidcache`,
 `-restore`, a disabled capability allowlist, a disabled job kill-on-exit, an
 explicit temp directory or disabled temp, environment settings for
 `LOCALAPPDATA`/`TEMP`/`TMP`, and console-inherit stdio (or `-stdio auto` when
-sbxshell has a console). A normal MXC program is non-interactive: use
-`-stdio pipe`, or `auto` when there is no console. The exception is
-`-exec :shell:`, which runs a command loop over the pipes and creates a fresh
-container for each command line. Console inheritance and the FFI PTY path are
-not part of this cut.
+sbxshell has a console). A normal MXC program does not attach to the host
+console: use `-stdio pipe`, or `auto` when there is no console. The exception is
+`-exec :shell:`, which runs a command loop over the pipes, creates a fresh
+container for each command line, and relays the host's stdin to the running
+line's children through a pipe. A child still sees a pipe, not a console;
+console inheritance and the FFI PTY path are not part of this cut.
 
 `mxc_ffi.dll` is loaded dynamically from beside `sbxshell.exe` first, then from
 `%SystemRoot%\System32`; the search does not use `PATH`, the current directory
@@ -277,8 +278,11 @@ groups, and the builtins `cd`/`chdir`, `dir`, `type`, `copy`, `move`,
 `help` and `rem`. External `.exe`/`.com` images are launched with
 `CreateProcessW` from the resolved image and the command line as typed.
 `.bat`/`.cmd` files and bare batch shims are rejected with guidance to use
-`cmd /c`; an explicit `cmd` or `cmd.exe` is allowed. Child stdin is EOF, and
-pipelines connect their stages with pipes.
+`cmd /c`; an explicit `cmd` or `cmd.exe` is allowed. A child's stdin is the
+shell's stdin relayed through the worker's pipe: a child that reads stdin,
+including a bare `cmd.exe`, receives the host input, and bytes it does not
+consume are returned to the shell after it exits. The child sees a pipe, not a
+console. Pipelines connect their stages with pipes.
 
 The startup help block is on by default and can be disabled with
 `-shell-banner=false`. Denial diagnostics default to `hints`, which keeps a

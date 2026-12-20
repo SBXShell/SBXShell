@@ -215,6 +215,14 @@ func newMXCLibrary(path string, mod mxcModule) (*mxcLibrary, error) {
 func (l *mxcLibrary) Path() string    { return l.path }
 func (l *mxcLibrary) Version() string { return l.version }
 
+// SupportsExtendedSpawn reports whether the loaded DLL exposes
+// mxc_spawn_extended_json, which the interactive shell needs to hand its
+// worker inherited pipes.
+func (l *mxcLibrary) SupportsExtendedSpawn() bool {
+	_, ok := l.procs["mxc_spawn_extended_json"]
+	return ok
+}
+
 // SupportsCaptureMetadata reports whether the loaded DLL exposes the extended
 // spawn, terminal wait, and output metadata/warnings getters required by
 // capture diagnostics. Capture is refused without them.
@@ -456,10 +464,9 @@ func (l *mxcLibrary) Spawn(request []byte) (mxcChild, error) {
 	return &mxcSandbox{lib: l, handle: handle}, nil
 }
 
-// SpawnExtended starts a sandbox through mxc_spawn_extended_json. It is used
-// only when capture diagnostics need the post-exit metadata and warnings
-// getters; the basic spawn path stays on mxc_spawn_json.
-func (l *mxcLibrary) SpawnExtended(request []byte) (mxcChild, error) {
+// SpawnExtended starts a sandbox through mxc_spawn_extended_json and selects
+// its stdio mode. The basic spawn path stays on mxc_spawn_json.
+func (l *mxcLibrary) SpawnExtended(request []byte, stdio uint32) (mxcChild, error) {
 	if _, ok := l.procs["mxc_spawn_extended_json"]; !ok {
 		return nil, fmt.Errorf("MXC export mxc_spawn_extended_json is not available in this runtime")
 	}
@@ -469,11 +476,10 @@ func (l *mxcLibrary) SpawnExtended(request []byte) (mxcChild, error) {
 	}
 	var handle uintptr
 	var detail mxcErrorDetail
-	// stdio mode 0 is pipes; the launcher drains take_stdin/stdout/stderr.
 	status, err := l.call("mxc_spawn_extended_json",
 		uintptr(unsafe.Pointer(cstr)),
 		0,
-		0,
+		uintptr(stdio),
 		uintptr(unsafe.Pointer(&handle)),
 		uintptr(unsafe.Pointer(&detail)),
 	)
