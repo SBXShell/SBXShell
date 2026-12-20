@@ -38,6 +38,15 @@ var mxcRequiredExports = []string{
 	"mxc_error_detail_free",
 }
 
+// mxcOptionalExports are required only by shell capture diagnostics. The basic
+// -exec cmd.exe path must continue to work when they are absent.
+var mxcOptionalExports = []string{
+	"mxc_spawn_extended_json",
+	"mxc_sandbox_wait_with_error",
+	"mxc_sandbox_output_metadata_json",
+	"mxc_sandbox_warnings_json",
+}
+
 // mxcErrorDetail mirrors MxcErrorDetail (five NUL-terminated UTF-8 pointers).
 type mxcErrorDetail struct {
 	message     *byte
@@ -192,6 +201,12 @@ func newMXCLibrary(path string, mod mxcModule) (*mxcLibrary, error) {
 		}
 		lib.procs[name] = proc
 	}
+	for _, name := range mxcOptionalExports {
+		proc, err := mod.Proc(name)
+		if err == nil && proc != 0 {
+			lib.procs[name] = proc
+		}
+	}
 	lib.versionFn = lib.readVersion
 	lib.backendsFn = lib.readAvailableBackends
 	return lib, nil
@@ -199,6 +214,18 @@ func newMXCLibrary(path string, mod mxcModule) (*mxcLibrary, error) {
 
 func (l *mxcLibrary) Path() string    { return l.path }
 func (l *mxcLibrary) Version() string { return l.version }
+
+// SupportsCaptureMetadata reports whether the loaded DLL exposes the extended
+// spawn, terminal wait, and output metadata/warnings getters required by
+// capture diagnostics. Capture is refused without them.
+func (l *mxcLibrary) SupportsCaptureMetadata() bool {
+	for _, name := range mxcOptionalExports {
+		if _, ok := l.procs[name]; !ok {
+			return false
+		}
+	}
+	return true
+}
 
 func (l *mxcLibrary) checkVersionAndBackends() error {
 	version, err := l.versionFn()
@@ -429,6 +456,45 @@ func (l *mxcLibrary) Spawn(request []byte) (mxcChild, error) {
 	return &mxcSandbox{lib: l, handle: handle}, nil
 }
 
+// SpawnExtended starts a sandbox through mxc_spawn_extended_json. It is used
+// only when capture diagnostics need the post-exit metadata and warnings
+// getters; the basic spawn path stays on mxc_spawn_json.
+func (l *mxcLibrary) SpawnExtended(request []byte) (mxcChild, error) {
+	if _, ok := l.procs["mxc_spawn_extended_json"]; !ok {
+		return nil, fmt.Errorf("MXC export mxc_spawn_extended_json is not available in this runtime")
+	}
+	cstr, err := syscall.BytePtrFromString(string(request))
+	if err != nil {
+		return nil, fmt.Errorf("encode MXC spawn request: %w", err)
+	}
+	var handle uintptr
+	var detail mxcErrorDetail
+	// stdio mode 0 is pipes; the launcher drains take_stdin/stdout/stderr.
+	status, err := l.call("mxc_spawn_extended_json",
+		uintptr(unsafe.Pointer(cstr)),
+		0,
+		0,
+		uintptr(unsafe.Pointer(&handle)),
+		uintptr(unsafe.Pointer(&detail)),
+	)
+	runtime.KeepAlive(cstr)
+	runtime.KeepAlive(request)
+	if err != nil {
+		return nil, err
+	}
+	if status != 0 {
+		err := mxcDetailError("mxc_spawn_extended_json", status, &detail)
+		l.freeErrorDetail(&detail)
+		return nil, err
+	}
+	if handle == 0 {
+		l.freeErrorDetail(&detail)
+		return nil, fmt.Errorf("mxc_spawn_extended_json succeeded but returned no sandbox handle")
+	}
+	l.freeErrorDetail(&detail)
+	return &mxcSandbox{lib: l, handle: handle}, nil
+}
+
 type mxcSandbox struct {
 	lib    *mxcLibrary
 	handle uintptr
@@ -489,6 +555,30 @@ func (s *mxcSandbox) TryWait() (exit int32, running, timedOut bool, err error) {
 	return outExit, outRunning != 0, outTimedOut != 0, nil
 }
 
+// WaitTerminal performs the blocking terminal wait. The non-blocking TryWait
+// poll only observes the process; a terminal wait is what finalizes structured
+// output such as captureDenials metadata.
+func (s *mxcSandbox) WaitTerminal() (int32, bool, error) {
+	var outExit, outTimedOut int32
+	var detail mxcErrorDetail
+	status, callErr := s.lib.call("mxc_sandbox_wait_with_error",
+		s.handle,
+		uintptr(unsafe.Pointer(&outExit)),
+		uintptr(unsafe.Pointer(&outTimedOut)),
+		uintptr(unsafe.Pointer(&detail)),
+	)
+	if callErr != nil {
+		return 0, false, callErr
+	}
+	if status != 0 {
+		err := mxcDetailError("mxc_sandbox_wait_with_error", status, &detail)
+		s.lib.freeErrorDetail(&detail)
+		return 0, false, err
+	}
+	s.lib.freeErrorDetail(&detail)
+	return outExit, outTimedOut != 0, nil
+}
+
 func (s *mxcSandbox) Kill() error {
 	if s.handle == 0 {
 		return fmt.Errorf("MXC sandbox handle is already freed")
@@ -501,6 +591,49 @@ func (s *mxcSandbox) Kill() error {
 		return fmt.Errorf("mxc_sandbox_kill failed with MXC status %d", status)
 	}
 	return nil
+}
+
+// OutputMetadata returns the JSON document the DLL produced for the completed
+// sandbox. It must be called before Free. An empty string with a nil error
+// means the runtime reported no metadata.
+func (s *mxcSandbox) OutputMetadata() (string, error) {
+	return s.readJSONExport("mxc_sandbox_output_metadata_json")
+}
+
+// Warnings returns the JSON warnings document for the completed sandbox. It
+// must be called before Free. An empty string with a nil error means the
+// runtime reported no warnings.
+func (s *mxcSandbox) Warnings() (string, error) {
+	return s.readJSONExport("mxc_sandbox_warnings_json")
+}
+
+func (s *mxcSandbox) readJSONExport(name string) (string, error) {
+	if s.handle == 0 {
+		return "", fmt.Errorf("MXC sandbox handle is already freed")
+	}
+	if _, ok := s.lib.procs[name]; !ok {
+		return "", fmt.Errorf("MXC export %s is not available in this runtime", name)
+	}
+	var out *byte
+	status, err := s.lib.call(name, s.handle, uintptr(unsafe.Pointer(&out)))
+	if err != nil {
+		return "", err
+	}
+	if status != 0 {
+		return "", fmt.Errorf("%s failed with MXC status %d", name, status)
+	}
+	if out == nil {
+		// A successful status with a null pointer means the runtime had no
+		// document to return (for example, no warnings). Treat that as an
+		// empty document, not as an error.
+		return "", nil
+	}
+	result, readErr := mxcReadCString(uintptr(unsafe.Pointer(out)))
+	s.lib.freeString(uintptr(unsafe.Pointer(out)))
+	if readErr != nil {
+		return "", fmt.Errorf("read %s result: %w", name, readErr)
+	}
+	return result, nil
 }
 
 func (s *mxcSandbox) Free() error {

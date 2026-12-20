@@ -175,6 +175,93 @@ func TestBuildConfigArgsAppendWithoutDashArgs(t *testing.T) {
 	}
 }
 
+func TestBuildConfigShellOptions(t *testing.T) {
+	dir := t.TempDir()
+	cfg, err := buildConfig("", overrides{
+		paths:  []string{dir},
+		exec:   ":shell:",
+		mxc:    true,
+		mxcSet: true,
+	})
+	if err != nil {
+		t.Fatalf("buildConfig shell defaults: %v", err)
+	}
+	if cfg.ShellDenials != "hints" {
+		t.Fatalf("shell_denials default = %q, want hints", cfg.ShellDenials)
+	}
+	if !cfg.shellBannerEnabled() {
+		t.Fatal("shell banner should default to on")
+	}
+	if cfg.Stdio != string(StdioPipe) {
+		t.Fatalf("shell stdio = %q, want pipe", cfg.Stdio)
+	}
+
+	cfg, err = buildConfig("", overrides{
+		paths:          []string{dir},
+		exec:           ":shell:",
+		mxc:            true,
+		mxcSet:         true,
+		shellBanner:    false,
+		shellBannerSet: true,
+		shellDenials:   "CAPTURE",
+	})
+	if err != nil {
+		t.Fatalf("buildConfig shell capture: %v", err)
+	}
+	if cfg.shellBannerEnabled() || cfg.ShellDenials != "capture" {
+		t.Fatalf("shell banner=%v denials=%q", cfg.shellBannerEnabled(), cfg.ShellDenials)
+	}
+}
+
+func TestConfigFileShellOptions(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+	body := `{
+	  "exec": ":shell:",
+	  "mxc": true,
+	  "paths": [` + quoteJSON(dir) + `],
+	  "shell_banner": false,
+	  "shell_denials": "capture"
+	}`
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := buildConfig(path, overrides{})
+	if err != nil {
+		t.Fatalf("buildConfig shell config file: %v", err)
+	}
+	if cfg.shellBannerEnabled() || cfg.ShellDenials != "capture" {
+		t.Fatalf("config shell options = banner %v denials %q", cfg.shellBannerEnabled(), cfg.ShellDenials)
+	}
+}
+
+func TestBuildConfigShellErrors(t *testing.T) {
+	dir := t.TempDir()
+	base := overrides{paths: []string{dir}, exec: ":shell:", mxc: true, mxcSet: true}
+	with := func(change func(*overrides)) overrides {
+		value := base
+		change(&value)
+		return value
+	}
+	tests := []struct {
+		name string
+		ov   overrides
+	}{
+		{"shell without mxc", with(func(o *overrides) { o.mxc = false })},
+		{"shell with args", with(func(o *overrides) { o.args = "dir"; o.argsSet = true })},
+		{"shell with inherit", with(func(o *overrides) { o.stdio = "inherit" })},
+		{"capture with cmd", overrides{paths: []string{dir}, exec: "cmd.exe", shellDenials: "capture"}},
+		{"bad denials mode", with(func(o *overrides) { o.shellDenials = "bogus" })},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := buildConfig("", tc.ov); err == nil {
+				t.Fatal("expected an error")
+			}
+		})
+	}
+}
+
 func TestBuildConfigErrors(t *testing.T) {
 	dir := t.TempDir()
 	tests := []struct {

@@ -35,6 +35,12 @@ type mxcRuntime interface {
 	Spawn(request []byte) (mxcChild, error)
 }
 
+// mxcExtendedSpawner is implemented by the FFI library when capture
+// diagnostics are available. The basic spawn path does not use it.
+type mxcExtendedSpawner interface {
+	SpawnExtended(request []byte) (mxcChild, error)
+}
+
 type mxcChild interface {
 	TakeStdin() (mxcWriteStream, error)
 	TakeStdout() (mxcReadStream, error)
@@ -42,6 +48,30 @@ type mxcChild interface {
 	TryWait() (exit int32, running, timedOut bool, err error)
 	Kill() error
 	Free() error
+}
+
+// mxcTerminalWaiter is implemented by the real FFI child. A terminal wait
+// finalizes structured output such as captureDenials metadata; the non-blocking
+// TryWait poll does not.
+type mxcTerminalWaiter interface {
+	WaitTerminal() (exit int32, timedOut bool, err error)
+}
+
+// mxcMetadataReader is implemented by the real FFI child when the optional
+// output-metadata and warnings exports are available.
+type mxcMetadataReader interface {
+	OutputMetadata() (string, error)
+	Warnings() (string, error)
+}
+
+// mxcExitMetadata captures the post-exit metadata reads so a caller can report
+// capture diagnostics after launchMXCWith has freed the sandbox.
+type mxcExitMetadata struct {
+	Read         bool
+	OutputJSON   string
+	WarningsJSON string
+	OutputErr    error
+	WarningsErr  error
 }
 
 type mxcReadStream interface {
@@ -244,12 +274,19 @@ type mxcUI struct {
 }
 
 type mxcProcessContainer struct {
-	Capabilities []string                       `json:"capabilities"`
-	Filesystem   *mxcProcessContainerFilesystem `json:"filesystem,omitempty"`
+	Capabilities   []string                       `json:"capabilities"`
+	Filesystem     *mxcProcessContainerFilesystem `json:"filesystem,omitempty"`
+	CaptureDenials *mxcCaptureDenials             `json:"captureDenials,omitempty"`
 }
 
 type mxcProcessContainerFilesystem struct {
 	EnumeratePaths []string `json:"enumeratePaths,omitempty"`
+}
+
+type mxcCaptureDenials struct {
+	Mode       string `json:"mode"`
+	OutputPath string `json:"outputPath"`
+	RetainEtl  bool   `json:"retainEtl,omitempty"`
 }
 
 func buildMXCRequest(cfg *Config) ([]byte, error) {
@@ -257,6 +294,17 @@ func buildMXCRequest(cfg *Config) ([]byte, error) {
 }
 
 func buildMXCRequestWithEnv(cfg *Config, env []string) ([]byte, error) {
+	return buildMXCRequestInternal(cfg, env, "", mxcEnumeratePaths(cfg.Paths, cfg.ReadPaths))
+}
+
+// buildMXCRequestForShell adds the hidden worker executable as a read-only file
+// grant. enumeratePaths still comes only from the user's grants: the worker
+// path must not widen directory enumeration on its volume.
+func buildMXCRequestForShell(cfg *Config, env []string, workerPath string) ([]byte, error) {
+	return buildMXCRequestInternal(cfg, env, workerPath, mxcEnumeratePaths(cfg.Paths, cfg.ReadPaths))
+}
+
+func buildMXCRequestInternal(cfg *Config, env []string, workerPath string, enumeratePaths []string) ([]byte, error) {
 	if strings.TrimSpace(cfg.Exec) == "" {
 		return nil, usagef("MXC request has no program to run")
 	}
@@ -274,16 +322,42 @@ func buildMXCRequestWithEnv(cfg *Config, env []string) ([]byte, error) {
 			return nil, usagef("refusing a volume-root MXC grant %q", p)
 		}
 	}
+	if workerPath != "" {
+		if err := checkMXCRequestPath("worker", workerPath); err != nil {
+			return nil, err
+		}
+		if isVolumeRoot(workerPath) {
+			return nil, usagef("refusing a volume-root MXC worker path %q", workerPath)
+		}
+		if info, err := os.Stat(workerPath); err != nil {
+			return nil, usagef("MXC worker executable %q: %v", workerPath, err)
+		} else if info.IsDir() {
+			return nil, usagef("MXC worker path %q is a directory", workerPath)
+		}
+	}
 	if err := checkMXCRequestPath("cwd", cfg.Cwd); err != nil {
 		return nil, err
 	}
 	if !mxcCwdAllowed(cfg.Cwd, cfg.Paths, cfg.ReadPaths) {
 		return nil, usagef("MXC cwd %q is not inside a read-write or read-only grant", cfg.Cwd)
 	}
-	enumeratePaths := mxcEnumeratePaths(cfg.Paths, cfg.ReadPaths)
 	for _, p := range enumeratePaths {
 		if err := checkMXCRequestPath("enumerate", p); err != nil {
 			return nil, err
+		}
+	}
+	readonly := append([]string(nil), cfg.ReadPaths...)
+	if workerPath != "" && !containsFoldPath(readonly, workerPath) {
+		readonly = append(readonly, workerPath)
+	}
+	var capture *mxcCaptureDenials
+	if cfg.shellCaptureOutput != "" {
+		if err := checkMXCRequestPath("capture output", cfg.shellCaptureOutput); err != nil {
+			return nil, err
+		}
+		capture = &mxcCaptureDenials{
+			Mode:       "block",
+			OutputPath: cfg.shellCaptureOutput,
 		}
 	}
 
@@ -303,7 +377,7 @@ func buildMXCRequestWithEnv(cfg *Config, env []string) ([]byte, error) {
 		},
 		Filesystem: mxcFilesystem{
 			ReadwritePaths: append([]string(nil), cfg.Paths...),
-			ReadonlyPaths:  append([]string(nil), cfg.ReadPaths...),
+			ReadonlyPaths:  readonly,
 		},
 		Network: mxcNetwork{
 			Egress:  mxcNetworkEgress{Default: "allow"},
@@ -319,6 +393,7 @@ func buildMXCRequestWithEnv(cfg *Config, env []string) ([]byte, error) {
 			Filesystem: &mxcProcessContainerFilesystem{
 				EnumeratePaths: enumeratePaths,
 			},
+			CaptureDenials: capture,
 		},
 	}
 	data, err := json.Marshal(&req)
@@ -326,6 +401,16 @@ func buildMXCRequestWithEnv(cfg *Config, env []string) ([]byte, error) {
 		return nil, fmt.Errorf("marshal MXC request: %w", err)
 	}
 	return data, nil
+}
+
+func containsFoldPath(paths []string, p string) bool {
+	clean := filepath.Clean(p)
+	for _, q := range paths {
+		if strings.EqualFold(filepath.Clean(q), clean) {
+			return true
+		}
+	}
+	return false
 }
 
 func checkMXCRequestPath(kind, p string) error {
@@ -460,7 +545,40 @@ func runMXCSandboxWith(cfg *Config, stderr io.Writer, rt mxcRuntime) (int, error
 }
 
 func launchMXC(rt mxcRuntime, request []byte) (int, error) {
-	child, err := rt.Spawn(request)
+	return launchMXCWith(rt, request, mxcLaunchOptions{
+		stdin:            os.Stdin,
+		stdout:           os.Stdout,
+		stderr:           os.Stderr,
+		closeStdinOnStop: true,
+	})
+}
+
+type mxcLaunchOptions struct {
+	stdin            io.Reader
+	stdout           io.Writer
+	stderr           io.Writer
+	closeStdinOnStop bool
+	metadata         *mxcExitMetadata
+}
+
+func launchMXCWith(rt mxcRuntime, request []byte, opts mxcLaunchOptions) (int, error) {
+	if opts.stdout == nil {
+		opts.stdout = io.Discard
+	}
+	if opts.stderr == nil {
+		opts.stderr = io.Discard
+	}
+	var child mxcChild
+	var err error
+	if opts.metadata != nil {
+		spawner, ok := rt.(mxcExtendedSpawner)
+		if !ok {
+			return 1, fmt.Errorf("MXC extended spawn is unavailable, so capture diagnostics cannot be enabled")
+		}
+		child, err = spawner.SpawnExtended(request)
+	} else {
+		child, err = rt.Spawn(request)
+	}
 	if err != nil {
 		return 1, err
 	}
@@ -503,7 +621,11 @@ func launchMXC(rt mxcRuntime, request []byte) (int, error) {
 	go func() {
 		defer relays.Done()
 		defer close(stdinDone)
-		if err := relayMXCWrite(stdin, os.Stdin, &stdinStop); err != nil && !stdinStop.Load() {
+		if opts.stdin == nil {
+			if err := stdin.Flush(); err != nil {
+				report(fmt.Errorf("MXC stdin flush: %w", err))
+			}
+		} else if err := relayMXCWrite(stdin, opts.stdin, &stdinStop); err != nil && !stdinStop.Load() {
 			report(fmt.Errorf("MXC stdin relay: %w", err))
 		}
 		if err := stdin.Free(); err != nil {
@@ -512,7 +634,7 @@ func launchMXC(rt mxcRuntime, request []byte) (int, error) {
 	}()
 	go func() {
 		defer relays.Done()
-		if err := relayMXCRead(stdout, os.Stdout); err != nil {
+		if err := relayMXCRead(stdout, opts.stdout); err != nil {
 			report(fmt.Errorf("MXC stdout relay: %w", err))
 		}
 		if err := stdout.Free(); err != nil {
@@ -521,7 +643,7 @@ func launchMXC(rt mxcRuntime, request []byte) (int, error) {
 	}()
 	go func() {
 		defer relays.Done()
-		if err := relayMXCRead(stderr, os.Stderr); err != nil {
+		if err := relayMXCRead(stderr, opts.stderr); err != nil {
 			report(fmt.Errorf("MXC stderr relay: %w", err))
 		}
 		if err := stderr.Free(); err != nil {
@@ -578,6 +700,21 @@ func launchMXC(rt mxcRuntime, request []byte) (int, error) {
 			break
 		}
 		if !running {
+			if opts.metadata != nil {
+				// The poll only observes termination. Run the terminal wait so
+				// structured output (notably captureDenials metadata) is
+				// finalized before the handle is freed.
+				if waiter, ok := child.(mxcTerminalWaiter); ok {
+					waitExit, waitTimedOut, err := waiter.WaitTerminal()
+					if err != nil {
+						waitErr = fmt.Errorf("MXC terminal wait: %w", err)
+						terminal = true
+						break
+					}
+					exit = waitExit
+					timed = waitTimedOut
+				}
+			}
 			exitCode = exit
 			timedOut = timed
 			terminal = true
@@ -601,9 +738,11 @@ func launchMXC(rt mxcRuntime, request []byte) (int, error) {
 	case <-stdinDone:
 	default:
 		stdinStop.Store(true)
-		// Closing this process's stdin is safe here: MXC mode is
-		// run-to-completion and the relay is the only reader left.
-		_ = os.Stdin.Close()
+		if opts.closeStdinOnStop {
+			// Closing this process's stdin is safe only for the
+			// run-to-completion launcher: the relay is the only reader left.
+			_ = os.Stdin.Close()
+		}
 	}
 	relays.Wait()
 
@@ -618,6 +757,17 @@ func launchMXC(rt mxcRuntime, request []byte) (int, error) {
 		}
 	}
 drained:
+
+	if opts.metadata != nil {
+		opts.metadata.Read = true
+		if reader, ok := child.(mxcMetadataReader); ok && !freedEarly {
+			opts.metadata.OutputJSON, opts.metadata.OutputErr = reader.OutputMetadata()
+			opts.metadata.WarningsJSON, opts.metadata.WarningsErr = reader.Warnings()
+		} else {
+			opts.metadata.OutputErr = fmt.Errorf("MXC output metadata is unavailable")
+			opts.metadata.WarningsErr = fmt.Errorf("MXC warnings metadata is unavailable")
+		}
+	}
 
 	if !freedEarly {
 		if err := child.Free(); err != nil && fatalErr == nil {

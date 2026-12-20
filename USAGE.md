@@ -34,7 +34,9 @@ If the child tries to write outside the granted folders it gets
 | `-cwd <dir>` | Working directory. Defaults to the first directory path. MXC mode requires it to be inside a grant. |
 | `-integrity <level>` | Integrity level of the **child process**: `medium` (default), `low`, `high`. MXC mode accepts only `medium`. |
 | `-label <level>` | Integrity label written onto the **paths**: `none` (default), `medium`, `low`, `high`. `low` also installs the write allowlist, `medium` removes it again. MXC mode accepts only `none`. |
-| `-stdio <mode>` | `auto` (default), `inherit` or `pipe`. MXC mode accepts `pipe` (or `auto` without a console); `inherit` is refused. |
+| `-stdio <mode>` | `auto` (default), `inherit` or `pipe`. MXC mode accepts `pipe` (or `auto` without a console); `inherit` is refused. `-exec :shell:` accepts `auto` or `pipe` and always uses pipes. |
+| `-shell-banner` | Show the `:shell:` startup help block. Default `true`; use `-shell-banner=false` to hide it. Only affects `-exec :shell:`. |
+| `-shell-denials <mode>` | Denial diagnostics for `-exec :shell:`: `hints` (default) or `capture`. `capture` needs an MXC DLL that exposes capture metadata. |
 | `-temp <dir>` | Use this directory as the child's `TEMP`/`TMP` instead of a generated one. A directory you name is reused and never deleted. Not allowed with `-mxc`; MXC supplies its container profile. |
 | `-recursive` | Force each directory root's label/ACL to be rewritten so Windows re-propagates inheritance over the existing children, even when the root already looks provisioned. This is the repair mode; it does not make `sbxshell` walk the children. Not allowed with `-mxc`. |
 | `-sidcache <file>` | Where the path → capability SID map is stored. See [The SID cache](#the-sid-cache). Not allowed with `-mxc`. |
@@ -101,6 +103,13 @@ sbxshell -path "D:\repo\proj" -cwd "D:\repo\proj\src" `
 sbxshell -mxc -path "D:\work" -readpath "C:\Users\you\reference" `
          -cwd "D:\work" -stdio pipe -exec cmd.exe -args "/c dir"
 
+# Self-contained cmd-compatible shell in MXC (no cmd.exe dependency)
+sbxshell -mxc -path "D:\work" -cwd "D:\work" -stdio pipe -exec :shell:
+
+# The same shell, with transient denial capture and no startup help
+sbxshell -mxc -path "D:\work" -cwd "D:\work" -stdio pipe -exec :shell: `
+         -shell-banner=false -shell-denials capture
+
 # See what would happen, without touching anything
 sbxshell -path "D:\work" -integrity low -label low -exec cmd.exe -dry-run
 
@@ -163,6 +172,8 @@ A rerun on an already-provisioned folder prints `paths     : already labeled low
   "sidcache": "",
   "verbose": false,
   "dry_run": false,
+  "shell_banner": true,
+  "shell_denials": "hints",
   "env": {
     "inherit": true,
     "set": { "NPM_CONFIG_CACHE": "D:\\work\\scratch\\.npm" },
@@ -189,6 +200,12 @@ instead of being ignored. `integrity` is the child process level and
   MXC grants; they are rejected when `mxc` is false. `-mxc=false` overrides
   `"mxc": true`, and `-readpath` on the command line adds to `read_paths`. See
   [The MXC backend](#the-mxc-backend).
+- `shell_banner` (default `true`) and `shell_denials` (`"hints"`, the default, or
+  `"capture"`) configure the `-exec :shell:` command loop. They have no effect
+  on other programs, and `shell_denials: "capture"` is rejected unless `exec` is
+  `:shell:` and the MXC DLL exposes capture metadata. `-shell-banner` and
+  `-shell-denials` override them. See
+  [The self-contained shell](#the-self-contained-shell).
 - `env.inherit` starts from your environment; `false` uses a minimal block
   (`PATH`, `SystemRoot`, `USERPROFILE`, …). `env.set` adds or overrides;
   `env.unset` removes, case-insensitively.
@@ -280,7 +297,9 @@ that work are rejected rather than ignored:
 - `-restore` combined with `-mxc`;
 - `-temp`, `temp.dir`, or `temp.enabled: false`;
 - `env.set` or `env.unset` of `LOCALAPPDATA`, `TEMP` or `TMP`;
-- `-stdio inherit`, or `-stdio auto` when sbxshell has a console;
+- `-stdio inherit`, or `-stdio auto` when sbxshell has a console, except that
+  `-exec :shell:` accepts `auto` and always uses pipes;
+- `-args` with `-exec :shell:`;
 - `-readpath` / `read_paths` without `-mxc`.
 
 MXC owns the child lifecycle: sbxshell uses MXC's kill/free operations rather
@@ -314,12 +333,16 @@ enforce this posture fails the host-support probe.
 
 ### Stdio, exit status and dry run
 
-This cut is non-interactive. It spawns with pipe stdio and relays stdin, stdout
-and stderr concurrently, so a child that writes large amounts to both streams
-does not deadlock. The FFI PTY path and console inheritance are not available.
-A normal child exit propagates its exit code exactly; an explicit cancellation
-returns `130`, and a relay or cleanup failure returns nonzero. MXC's internal
-`-1` for a killed child is not passed through as the shell's exit code.
+A normal MXC program is run-to-completion and is non-interactive. It spawns
+with pipe stdio and relays stdin, stdout and stderr concurrently, so a child
+that writes large amounts to both streams does not deadlock. The FFI PTY path
+and console inheritance are not available. The exception is
+`-exec :shell:`, which runs a command loop over the pipes and creates a fresh
+container for each command line; see
+[The self-contained shell](#the-self-contained-shell). A normal child exit
+propagates its exit code exactly; an explicit cancellation returns `130`, and
+a relay or cleanup failure returns nonzero. MXC's internal `-1` for a killed
+child is not passed through as the shell's exit code.
 
 `-dry-run` loads and checks the DLL, performs the MXC host-support probe on the
 same request bytes a real spawn would use, prints the resolved DLL path and
@@ -344,6 +367,113 @@ sbxshell 0.2.0
   ro paths  : none
   enumerate : D:\
 ```
+
+## The self-contained shell
+
+`-exec :shell:` starts a command loop implemented by `sbxshell`; it does not
+use `cmd.exe` for parsing, builtins or orchestration. It is MXC-only:
+`-mxc` is required, and the working directory must be inside a grant. `-args`
+is rejected, and `-stdio inherit` is rejected; `-stdio auto` and `-stdio pipe`
+are both accepted and used as pipes.
+
+The host process never parses or executes a user command line. For each line it
+starts a hidden worker (`sbxshell.exe --sbxshell-worker …`) in a fresh MXC
+container and sends the raw line plus the session cwd, environment and
+errorlevel. The worker parses and runs the line inside the container. Stdout is
+passed through raw. The worker's stderr carries user stderr plus framed state,
+and the host applies the final state only after the worker exits and the output
+streams drain. A worker crash, timeout, missing frame or invalid frame leaves
+the session state unchanged. Child stderr cannot forge state: only the worker's
+framed control records are `STATE`; child output is always `DATA`.
+
+State persists from line to line: cwd, environment variables and errorlevel.
+The session environment starts from the environment `sbxshell` passes into the
+container; MXC adds its own container values, and only the worker's non-MXC
+changes are carried forward. `TEMP`, `TMP` and `LOCALAPPDATA` stay at MXC's
+container values.
+
+### Syntax and builtins
+
+The parser accepts a cmd-like subset:
+
+- `%VAR%` expansion at parse time; an undefined name stays literal. Dynamic
+  names include `%CD%`, `%ERRORLEVEL%`, `%DATE%`, `%TIME%` and `%RANDOM%`.
+- double quotes, `^` escapes, leading `@`, and `rem` / `::` comments;
+- `&`, `&&`, `||`, `|`, `<`, `>`, `>>`, `2>`, `2>>`, `2>&1`, `1>&2`, and a
+  single-line `( ... )` group.
+
+The builtins are:
+
+```text
+cd / chdir    dir          type         copy         move
+del / erase   mkdir / md   rmdir / rd   echo         set
+path          ver          exit         help         rem
+```
+
+They use cmd-style switches. Unsupported switches fail with an error rather
+than prompting. In particular, wildcard deletion and recursive deletion need
+`/q`, and overwriting an existing copy or move destination needs `/y`; prompts
+are not available. `help` and `COMMAND /?` print the generated reference.
+
+External commands are resolved from the session cwd and `PATH`. Only `.exe` and
+`.com` images are started directly. A direct `.bat`, `.cmd` or bare batch shim
+is rejected with the message `batch files are not run directly; use: cmd /c
+…`; run it explicitly through `cmd /c` when batch semantics are wanted. A
+direct `cmd` or `cmd.exe` invocation is allowed and is resolved from cwd/`PATH`,
+not `COMSPEC`. External processes are created with `CreateProcessW` using the
+resolved image and the expanded command line beginning with the command as
+typed, so arguments are not re-quoted through an argv array. A child's stdin is
+at EOF, and pipelines connect stages with pipes; interactive child input is not
+part of this version.
+
+### Errorlevel and exit
+
+External exits propagate their code. A command that cannot be found sets
+errorlevel `9009`; a builtin or syntax failure sets `1`; a pipeline sets the
+result of its last stage. `exit N` and `exit /b N` override the code and end
+the loop. End of input returns the last errorlevel as the `sbxshell` exit code.
+An interrupt ends the current command line with errorlevel `130` and the loop
+continues. A final `exit` with no argument uses the current errorlevel.
+
+### Limits
+
+One line is one command, up to 16,000 characters and no NUL bytes. This
+version has no delayed expansion, `%VAR%` substring or substitution forms,
+batch parameters, `if`, `for`, `call`, `goto`, labels, `setlocal`, `set /a`,
+`set /p`, `pushd`/`popd`, `start`, `pause`, or multi-line constructs. It is not
+a complete cmd or batch implementation; use `cmd /c …` when exact behavior is
+required.
+
+### Startup help and denial diagnostics
+
+The startup help block is generated from the same command registry as `help`.
+It is enabled by default, goes to stdout when stdin and stdout are both
+consoles and to stderr otherwise, and can be hidden with
+`-shell-banner=false` or `"shell_banner": false`.
+
+Denial diagnostics have two modes:
+
+- `hints` (default) is read-only. The host keeps a bounded 64 KiB in-memory tail
+  of the worker's stderr and, after a command whose errorlevel or stderr
+  indicates an access denial or process-initialization failure, prints a short
+  reminder to check the read/write and read-only grants. It writes no capture
+  files. The message says so and points at `-shell-denials capture`.
+- `capture` asks MXC to record denials for the command line. MXC writes the
+  capture files for that line; the host reports them to stderr after the worker
+  exits and then deletes the actionable JSON, its verbose sibling and any ETL
+  before the next prompt. A failed removal is reported with its path. The
+  report includes file, network and capability denials on every exit; when the
+  command failed it also includes verbose unsupported-object events (for example
+  a named `Directory` object under `BaseNamedObjects`). UI, registry and other
+  noise is suppressed. Entries are deduplicated and capped, and MXC's own
+  truncation markers are reported. With no reportable entries, nothing is
+  printed. The header calls these *recorded denials* and says they are evidence
+  of access checks, not proof that they caused the exit code.
+
+`capture` needs an MXC DLL that exports extended spawn, terminal wait, output
+metadata and warnings retrieval; otherwise `sbxshell` fails before starting the
+loop. Set the mode with `-shell-denials capture` or `"shell_denials": "capture"`.
+The setting `"capture"` is rejected unless `-exec` is `:shell:`.
 
 ## The SID cache
 
@@ -531,6 +661,38 @@ content outside the grants remains denied.
 
 ### `MXC mode cannot inherit the console`
 
-This cut is run-to-completion over pipes. Pass `-stdio pipe`; `-stdio auto` is
-also refused when sbxshell itself has a console. Interactive console and PTY
-support are not part of this backend yet.
+A normal MXC program is run-to-completion over pipes. Pass `-stdio pipe`;
+`-stdio auto` is also refused when sbxshell itself has a console.
+`-exec :shell:` is the exception: it accepts `auto` and `pipe`, always uses
+pipes, and runs its own command loop. Interactive console and PTY support are
+not part of this backend yet.
+
+### `-exec :shell:` prints the startup help on stderr
+
+The help block goes to stdout only when both stdin and stdout are consoles.
+When the loop is driven through pipes — the usual MXC case — it goes to stderr.
+Use `-shell-banner=false` or `"shell_banner": false` to hide it.
+
+### `-exec :shell:`: a batch file is rejected
+
+A direct `.bat`, `.cmd` or bare batch shim is not started by the shell. Use
+`cmd /c name.bat` when batch semantics are required. This is deliberate: the
+self-contained shell does not implement cmd batch execution, and silently
+running a batch file with different semantics would be worse than refusing it.
+
+### `-exec :shell:`: capture diagnostics are unavailable
+
+`-shell-denials capture` requires an MXC DLL that exports extended spawn,
+terminal wait, output metadata and warnings retrieval. If the DLL is older or
+incomplete, `sbxshell` fails before starting the loop instead of silently
+falling back to files or to hints. Use `-shell-denials hints` (the default) or
+a compatible DLL.
+
+### `-exec :shell:`: a command reports access denied
+
+Check that the path or object is inside the read/write and read-only grants.
+MXC can deny names and objects that file grants do not cover. The default hint
+mode prints a reminder but writes no files. For a transient, filtered record of
+the denials from one command line, use `-shell-denials capture`; the files are
+deleted after the report. A recorded denial is evidence of an access check, not
+proof that it caused the command's exit code.

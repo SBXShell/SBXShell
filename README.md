@@ -15,7 +15,10 @@ machine; anything that tries to write outside the granted folders gets
 
 That describes the default backend. An optional `-mxc` backend delegates to
 Microsoft Execution Containers' ProcessContainer instead; it is a separate
-mechanism with its own grants and read allowlist, described below.
+mechanism with its own grants and read allowlist, described below. An opt-in
+`-exec :shell:` mode goes one step further: it runs a self-contained,
+cmd-compatible command loop in MXC without using `cmd.exe` for parsing or
+builtins.
 
 ```powershell
 sbxshell -path "D:\work\scratch" -integrity low -label low -exec cmd.exe
@@ -219,9 +222,11 @@ integrity other than `medium`, token restrictions, `-recursive`, `-sidcache`,
 `-restore`, a disabled capability allowlist, a disabled job kill-on-exit, an
 explicit temp directory or disabled temp, environment settings for
 `LOCALAPPDATA`/`TEMP`/`TMP`, and console-inherit stdio (or `-stdio auto` when
-sbxshell has a console). The first cut is non-interactive: use
-`-stdio pipe`, or `auto` when there is no console. Console inheritance and the
-FFI PTY path are not part of this cut.
+sbxshell has a console). A normal MXC program is non-interactive: use
+`-stdio pipe`, or `auto` when there is no console. The exception is
+`-exec :shell:`, which runs a command loop over the pipes and creates a fresh
+container for each command line. Console inheritance and the FFI PTY path are
+not part of this cut.
 
 `mxc_ffi.dll` is loaded dynamically from beside `sbxshell.exe` first, then from
 `%SystemRoot%\System32`; the search does not use `PATH`, the current directory
@@ -250,6 +255,41 @@ version and says explicitly that this is preflight plus host support, not a
 guarantee that MXC will accept every policy detail at spawn time. A normal run
 propagates the child's exit code exactly; explicit cancellation returns `130`,
 and an MXC load, probe, spawn, relay or cleanup failure returns nonzero.
+
+## Self-contained shell
+
+`-exec :shell:` starts a command loop implemented by `sbxshell` itself. It is
+MXC-only, rejects `-args` and `-stdio inherit`, and uses pipes. The host never
+parses or executes a user command line: for each line it starts the same
+executable with a hidden worker flag in a fresh MXC container and passes the raw
+line plus the session cwd, environment and errorlevel. The worker parses and
+runs the line; stdout passes through raw, while the worker's stderr carries user
+stderr plus framed state. The host applies the returned cwd, environment and
+errorlevel only after the worker exits and both streams drain. A crash, missing
+frame or invalid frame leaves the previous state untouched, and child stderr
+cannot forge state.
+
+The parser supports a cmd-like subset: `%VAR%` expansion (with dynamic `%CD%`,
+`%ERRORLEVEL%`, `%DATE%`, `%TIME%`, `%RANDOM%`), quotes and `^`, `&`, `&&`, `||`,
+pipes, redirection (`<`, `>`, `>>`, `2>`, `2>>`, `2>&1`, `1>&2`), single-line
+groups, and the builtins `cd`/`chdir`, `dir`, `type`, `copy`, `move`,
+`del`/`erase`, `mkdir`/`md`, `rmdir`/`rd`, `echo`, `set`, `path`, `ver`, `exit`,
+`help` and `rem`. External `.exe`/`.com` images are launched with
+`CreateProcessW` from the resolved image and the command line as typed.
+`.bat`/`.cmd` files and bare batch shims are rejected with guidance to use
+`cmd /c`; an explicit `cmd` or `cmd.exe` is allowed. Child stdin is EOF, and
+pipelines connect their stages with pipes.
+
+The startup help block is on by default and can be disabled with
+`-shell-banner=false`. Denial diagnostics default to `hints`, which keeps a
+bounded 64 KiB in-memory stderr tail and writes no file. `-shell-denials capture`
+asks MXC to record denials for one command line, reports a filtered summary, and
+deletes the capture files before the next prompt. Recorded denials are evidence
+of access checks, not proof that they caused a later exit code. There is no
+delayed expansion, `if`, `for`, `call`, labels, batch parameters or multi-line
+syntax; exact cmd or batch behavior needs `cmd /c`. See
+**[USAGE.md](USAGE.md#the-self-contained-shell)** for the full syntax, limits,
+exit conventions and diagnostics details.
 
 ## What this is not
 
@@ -311,6 +351,9 @@ image's label. `sbxshell` detects that case and warns — see
 
 ```powershell
 go test ./...          # unit tests, no special privileges needed
+Push-Location shell
+go test ./...
+Pop-Location
 ```
 
 The end-to-end checks create scratch folders, label them, and run `cmd.exe`
@@ -325,11 +368,13 @@ go test -run TestE2E -v .
 ```
 
 The optional MXC checks need a directory containing the 1.3.0 `mxc_ffi.dll`;
-they copy that DLL beside a freshly built binary and drive the real backend:
+they copy that DLL beside a freshly built binary and drive the real backend,
+including the `:shell:` state, pipeline, batch, diagnostic and cancellation
+cases:
 
 ```powershell
 $env:SBXSHELL_MXC_DIR = "C:\path\to\mxc-1.3.0\x64"
-go test -run TestMXCE2E -v .
+go test -run 'TestMXCE2E|TestShellMXCE2E' -v .
 ```
 
 They are skipped when `SBXSHELL_MXC_DIR` is unset, and with `-short`. No MXC
@@ -391,3 +436,6 @@ learn from, but commercial use is granted by revenue rather than to the world.
 | `job.go` | Kill-on-close job object for the child tree. |
 | `mxc_windows.go` | MXC request builder, summary, pipe relays, cancellation and cleanup. |
 | `mxc_ffi_windows.go` | No-CGo `mxc_ffi.dll` loader and 1.3.0 FFI bindings. |
+| `shell_runner_windows.go` | Host side of `-exec :shell:`: per-line worker containers, framed state, hints and capture reports. |
+| `shell_capture_windows.go` | Transient MXC capture parsing, filtering, caps and cleanup. |
+| `shell/` | Nested `sbxshell/shell` module: parser, builtins, external launch, worker state and REPL. |

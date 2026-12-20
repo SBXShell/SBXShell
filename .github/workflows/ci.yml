@@ -47,6 +47,23 @@ jobs:
       - name: unit tests
         run: go test ./...
 
+      - name: shell module gofmt
+        shell: pwsh
+        working-directory: shell
+        run: |
+          $out = gofmt -l .
+          if ($out) {
+            $out
+            throw "gofmt reports unformatted files; run gofmt -w ."
+          }
+
+      - name: shell module vet, build and unit tests
+        working-directory: shell
+        run: |
+          go vet ./...
+          go build ./...
+          go test ./...
+
   build:
     name: cross-compile ${{ matrix.arch }}
     runs-on: windows-latest
@@ -89,6 +106,14 @@ jobs:
               if ($first -ne $got) { throw "$flag starts with '$first', expected '$got'" }
             }
           }
+
+      - name: shell module build (windows/${{ matrix.arch }})
+        working-directory: shell
+        env:
+          GOOS: windows
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: "0"
+        run: go build ./...
 
   # Privileged tests: they label real directories and create restricted
   # processes. They need an elevated runner (GitHub's windows-latest is), so

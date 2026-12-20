@@ -118,10 +118,14 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: mxcprobe <echo|flood|sleep|tree|connect> ...")
+		fmt.Fprintln(os.Stderr, "usage: mxcprobe <args|echo|flood|sleep|tree|connect> ...")
 		os.Exit(2)
 	}
 	switch os.Args[1] {
+	case "args":
+		for _, arg := range os.Args[2:] {
+			fmt.Printf("<%s>\n", arg)
+		}
 	case "echo":
 		data, err := io.ReadAll(os.Stdin)
 		if err != nil {

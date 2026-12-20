@@ -23,7 +23,16 @@ func ignoreCtrlC() {
 
 // hasConsole reports whether standard input is a console.
 func hasConsole() bool {
-	h, err := windows.GetStdHandle(windows.STD_INPUT_HANDLE)
+	return stdHandleIsConsole(windows.STD_INPUT_HANDLE)
+}
+
+// hasConsoleOutput reports whether standard output is a console.
+func hasConsoleOutput() bool {
+	return stdHandleIsConsole(windows.STD_OUTPUT_HANDLE)
+}
+
+func stdHandleIsConsole(id uint32) bool {
+	h, err := windows.GetStdHandle(id)
 	if err != nil {
 		return false
 	}

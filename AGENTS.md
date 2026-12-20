@@ -3,7 +3,9 @@
 `sbxshell` is a Windows-only Go CLI that runs a child process (normally an
 interactive shell) under a **restricted copy of the caller's own token**,
 optionally behind a **mandatory integrity label** plus a **per-path capability
-write allowlist**. No CGo, no elevation, no driver, no `LogonUser`.
+write allowlist**. An opt-in MXC-only `-exec :shell:` mode instead runs a
+self-contained, cmd-compatible command loop with no dependency on `cmd.exe` for
+parsing or builtins. No CGo, no elevation, no driver, no `LogonUser`.
 
 ```
 sbxshell -config config.json -exec cmd.exe
@@ -43,6 +45,10 @@ $env:GOFLAGS  = "-mod=mod"
 & D:\Programs\go\bin\go.exe build -o sbxshell.exe .
 & D:\Programs\go\bin\go.exe vet ./...
 & D:\Programs\go\bin\go.exe test ./...
+Push-Location shell
+& D:\Programs\go\bin\go.exe vet ./...
+& D:\Programs\go\bin\go.exe test ./...
+Pop-Location
 ```
 
 ### Machine quirks that have already cost time
@@ -88,12 +94,18 @@ $env:GOFLAGS  = "-mod=mod"
 | `job.go` | Kill-on-close job object so no sandboxed process outlives `sbxshell`. |
 | `mxc_windows.go` | MXC ProcessContainer request, summary, pipe relays, cancellation and cleanup. |
 | `mxc_ffi_windows.go` | No-CGo `mxc_ffi.dll` loader and 1.3.0 FFI bindings. |
+| `shell_runner_windows.go` | Host side of `-exec :shell:`: one worker container per line, state validation, hint diagnostics and capture reporting. |
+| `shell_capture_windows.go` | Transient MXC capture-denial report parser, filtering, caps and cleanup. No capture file survives a command line. |
+| `shell/` | Nested `sbxshell/shell` module: cmd-compatible parser, builtins, external process launch, framed worker state and REPL. It has no MXC import. |
 | `assets/logo.svg` | The logo: a shell prompt on the dial of a riveted safe door. Hand-written vector, no text, no external refs. |
 | `assets/logo.png` | 512×512 raster of the same mark, transparent outside the tile. `README.md` shows this file. |
 | `main_test.go` | Unit tests: tokenizer, config merge/defaults/validation, guards, env, SDDL. |
 | `e2e_windows_test.go` | Real runs of a freshly built binary (needs `SBXSHELL_E2E=1`). |
 | `mxc_windows_test.go` | Unit tests for MXC config, request, loader, ABI and dry-run. |
 | `mxc_e2e_windows_test.go` | Real MXC runs (needs `SBXSHELL_MXC_DIR` with `mxc_ffi.dll` 1.3.0). |
+| `shell_capture_windows_test.go` | Unit tests for capture metadata parsing, filtering, caps and cleanup. |
+| `shell_mxc_e2e_windows_test.go` | Real MXC `:shell:` runs: state, banner, args, pipelines, batch rejection, hint/capture diagnostics and signal cancellation. |
+| `shell/*_test.go` | Unit tests for the shell module's parser, state frames, builtins, help and REPL. |
 
 ### Logo
 
@@ -217,6 +229,24 @@ shows up in a clone and on GitHub without any CDN.
     impossible), and keep the copyright/notice text intact in every copy —
     including forks. New dependencies must be permissively licensed
     (MIT/BSD/Apache-2.0 style) or the header/License section must say so.
+17. **The trusted parent must never parse or execute a `:shell:` user line.**
+    The host sends the raw line to a hidden worker inside a fresh MXC container;
+    the worker owns parsing, builtins and external launch. The worker returns cwd,
+    environment and errorlevel only through the framed control stream, and the
+    parent applies that state only after the worker exits and stdout/stderr are
+    drained. A missing, invalid or truncated state frame leaves the session state
+    unchanged. Children may not forge state: their stderr is `DATA`, never
+    `STATE`.
+18. **The `:shell:` state delta is limited to what MXC did not own.** Send only
+    non-MXC environment changes back to the parent, reject attempts to change
+    `TEMP`, `TMP` or `LOCALAPPDATA`, and preserve those names from the base
+    environment. The worker's cwd must remain inside a grant.
+19. **Do not persist denial diagnostics.** Hint mode keeps only a bounded
+    in-memory stderr tail and writes no file. Capture mode keeps MXC's capture
+    files only for the life of one command line, reports after the worker exits,
+    and removes the actionable file, verbose sibling and ETL before the next
+    prompt. A failed cleanup is reported, not hidden. Recorded denials are
+    evidence of access checks, not proof that they caused a later exit code.
 
 ## Windows API notes (hard-won, keep them)
 
@@ -273,7 +303,9 @@ shows up in a clone and on GitHub without any CDN.
 
 ## Testing
 
-- `go test ./...` runs the unit tests; no special privileges required.
+- `go test ./...` in the root runs the unit tests; no special privileges
+  required. Run `go test ./...` in `shell` as well: it is a real nested module,
+  and its parser, builtins, worker frames and REPL are tested there.
 - The end-to-end tests build a fresh `sbxshell.exe` into `t.TempDir()` (quirk 1)
   and require `SBXSHELL_E2E=1` plus a medium-integrity token, because a
   sandboxed process cannot write labels:
@@ -288,11 +320,14 @@ $env:SBXSHELL_E2E = "1"
   `t.TempDir()`, copy the DLL beside it, and drive containment, read-only
   grants, directory listing, stdin/stdout/stderr streaming, container temp,
   kill/free, external termination, signal cancellation, open-stdin exit,
-  loopback posture and no-ACL-fallback cases:
+  loopback posture and no-ACL-fallback cases. The `TestShellMXCE2E` cases add
+  `:shell:` state and banner checks, external argument fidelity, pipelines,
+  batch rejection, hint/capture diagnostics, unsupported-object reporting and
+  Ctrl+Break cancellation:
 
 ```powershell
 $env:SBXSHELL_MXC_DIR = "C:\path\to\mxc-1.3.0\x64"
-& D:\Programs\go\bin\go.exe test -run TestMXCE2E -v .
+& D:\Programs\go\bin\go.exe test -run 'TestMXCE2E|TestShellMXCE2E' -v .
 ```
 
 - MXC tests are skipped without `SBXSHELL_MXC_DIR` and with `-short`, and are
@@ -383,10 +418,11 @@ Two workflows in `.github/workflows/`:
 
 - `ci.yml` — runs on push to `main`/`master`, on pull requests and on demand.
   - `verify`: `gofmt -l .` must be empty, then `go vet ./...`,
-    `go build ./...`, `go test ./...`.
+    `go build ./...`, `go test ./...`; the same checks run in the nested
+    `shell/` module.
   - `build`: cross-compile matrix for windows **amd64 and arm64** with
-    `CGO_ENABLED=0`. This is what catches an arm64-only breakage before a
-    release does.
+    `CGO_ENABLED=0`, including a `shell/` module build. This is what catches an
+    arm64-only breakage before a release does.
   - `e2e`: `SBXSHELL_E2E=1 go test -run TestE2E` on `windows-latest`, whose
     account is elevated enough to write labels. These are the privileged tests,
     and their failure is a real failure.

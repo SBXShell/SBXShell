@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"sbxshell/shell"
 )
 
 // Integrity is a Windows mandatory integrity level for the child process and
@@ -120,10 +122,22 @@ type Config struct {
 	Verbose bool `json:"verbose"`
 	DryRun  bool `json:"dry_run"`
 
+	// ShellBanner controls the :shell: startup help block (default true).
+	ShellBanner *bool `json:"shell_banner"`
+	// ShellDenials selects the :shell: denial diagnostics mode: "hints"
+	// (default) or "capture" (per-command transient capture files).
+	ShellDenials string `json:"shell_denials"`
+
 	// Targets and Warnings are derived by finalize; they are never read from
 	// or written to the JSON file.
 	Targets  []Target `json:"-"`
 	Warnings []string `json:"-"`
+
+	// argsGiven records that args was supplied, even if it expanded to nothing.
+	argsGiven bool
+	// shellCaptureOutput is the per-command capture document path for the
+	// shell runner. It is internal and never read from the JSON file.
+	shellCaptureOutput string
 }
 
 // EnvConfig controls the child's environment block.
@@ -213,23 +227,26 @@ func loadConfig(path string) (*Config, error) {
 
 // overrides carries CLI flag values on top of a (possibly absent) config file.
 type overrides struct {
-	paths     []string
-	readPaths []string
-	exec      string
-	args      string
-	argsSet   bool
-	cwd       string
-	stdio     string
-	integrity string
-	label     string
-	sidCache  string
-	temp      string
-	mxc       bool
-	mxcSet    bool
-	recursive bool
-	verbose   bool
-	dryRun    bool
-	extraArgs []string
+	paths          []string
+	readPaths      []string
+	exec           string
+	args           string
+	argsSet        bool
+	cwd            string
+	stdio          string
+	integrity      string
+	label          string
+	sidCache       string
+	temp           string
+	mxc            bool
+	mxcSet         bool
+	recursive      bool
+	verbose        bool
+	dryRun         bool
+	shellBanner    bool
+	shellBannerSet bool
+	shellDenials   string
+	extraArgs      []string
 }
 
 // buildConfig merges the config file with CLI overrides, applies defaults and
@@ -286,6 +303,14 @@ func buildConfig(cfgPath string, ov overrides) (*Config, error) {
 	if ov.dryRun {
 		cfg.DryRun = true
 	}
+	if ov.shellBannerSet {
+		value := ov.shellBanner
+		cfg.ShellBanner = &value
+	}
+	if ov.shellDenials != "" {
+		cfg.ShellDenials = ov.shellDenials
+	}
+	cfg.argsGiven = ov.argsSet || len(cfg.Args) > 0
 	cfg.Args = append(cfg.Args, ov.extraArgs...)
 
 	if err := cfg.finalize(); err != nil {
@@ -326,6 +351,34 @@ func (c *Config) finalize() error {
 		return usagef("invalid stdio %q: want auto, inherit or pipe", c.Stdio)
 	}
 	c.Stdio = string(mode)
+
+	if c.Exec == shell.ExecName {
+		if !c.MXC {
+			return usagef("-exec %s requires -mxc", shell.ExecName)
+		}
+		if c.argsGiven || len(c.Args) > 0 {
+			return usagef("-exec %s does not accept -args; type command lines at the shell prompt", shell.ExecName)
+		}
+		if mode == StdioInherit {
+			return usagef("-exec %s cannot inherit the console: pass -stdio pipe or auto", shell.ExecName)
+		}
+		c.Stdio = string(StdioPipe)
+		mode = StdioPipe
+	}
+
+	if c.ShellDenials == "" {
+		c.ShellDenials = "hints"
+	}
+	denials := strings.ToLower(strings.TrimSpace(c.ShellDenials))
+	switch denials {
+	case "hints", "capture":
+		c.ShellDenials = denials
+	default:
+		return usagef("invalid shell_denials %q: want hints or capture", c.ShellDenials)
+	}
+	if c.ShellDenials == "capture" && c.Exec != shell.ExecName {
+		return usagef(`shell_denials "capture" requires -exec %s`, shell.ExecName)
+	}
 
 	if c.SidCache != "" {
 		abs, err := filepath.Abs(c.SidCache)
@@ -476,6 +529,10 @@ func (c *Config) disableMaxPrivilege() bool {
 }
 
 func (c *Config) inheritEnv() bool { return c.Env.Inherit == nil || *c.Env.Inherit }
+
+func (c *Config) shellBannerEnabled() bool {
+	return c.ShellBanner == nil || *c.ShellBanner
+}
 
 func (c *Config) tempEnabled() bool { return c.Temp.Enabled == nil || *c.Temp.Enabled }
 

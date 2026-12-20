@@ -9,6 +9,8 @@ import (
 	"strings"
 
 	"golang.org/x/sys/windows"
+
+	"sbxshell/shell"
 )
 
 // stringList is a repeatable string flag.
@@ -117,6 +119,9 @@ func mxcFlagTakesValue(fs *flag.FlagSet, args []string) bool {
 // The information flags write to stdout; diagnostics and the usage that follows
 // an error go to stderr.
 func realMain(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && args[0] == shell.WorkerFlag {
+		return shell.RunWorker(args)
+	}
 	fs := flag.NewFlagSet("sbxshell", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
@@ -137,6 +142,8 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		recursive     bool
 		dryRun        bool
 		verbose       bool
+		shellBanner   bool
+		shellDenials  string
 		showVersion   bool
 		showLicense   bool
 		showHelp      bool
@@ -146,7 +153,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&readPathFlags, "readpath", "read-only MXC path grant, directory or file (repeatable)")
 	fs.BoolVar(&mxc, "mxc", false, "run under MXC ProcessContainer instead of the token/ACL backend (needs mxc_ffi.dll 1.3.0)")
 	fs.StringVar(&configPath, "config", "", "JSON configuration file")
-	fs.StringVar(&execFlag, "exec", "", "program to run inside the sandbox")
+	fs.StringVar(&execFlag, "exec", "", "program to run inside the sandbox (:shell: for the built-in MXC shell)")
 	fs.StringVar(&argsFlag, "args", "", `arguments for the program, e.g. "xxx --some 123"`)
 	fs.StringVar(&cwdFlag, "cwd", "", "working directory for the child")
 	fs.StringVar(&stdioFlag, "stdio", "", "stdio mode: auto, inherit or pipe")
@@ -158,6 +165,8 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&recursive, "recursive", false, "force the root label/ACL rewrite so Windows re-propagates inheritance to existing children")
 	fs.BoolVar(&dryRun, "dry-run", false, "print the plan without relabeling or launching (MXC: local preflight plus FFI host probe)")
 	fs.BoolVar(&verbose, "verbose", false, "verbose output")
+	fs.BoolVar(&shellBanner, "shell-banner", true, "show the :shell: startup help (default true)")
+	fs.StringVar(&shellDenials, "shell-denials", "", "shell denial diagnostics: hints (default) or capture (MXC must expose capture metadata)")
 	fs.BoolVar(&showVersion, "version", false, "print the version")
 	fs.BoolVar(&showLicense, "license", false, "print the license and exit")
 	fs.BoolVar(&showHelp, "help", false, "print this help and exit")
@@ -196,6 +205,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	argsSet := false
 	restoreSet := false
 	mxcSet := false
+	shellBannerSet := false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "args":
@@ -204,6 +214,8 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 			restoreSet = true
 		case "mxc":
 			mxcSet = true
+		case "shell-banner":
+			shellBannerSet = true
 		}
 	})
 
@@ -227,23 +239,26 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 	}
 
 	cfg, err := buildConfig(configPath, overrides{
-		paths:     pathFlags,
-		readPaths: readPathFlags,
-		exec:      execFlag,
-		mxc:       mxc,
-		mxcSet:    mxcSet,
-		args:      argsFlag,
-		argsSet:   argsSet,
-		cwd:       cwdFlag,
-		stdio:     stdioFlag,
-		integrity: integrityFlag,
-		label:     labelFlag,
-		sidCache:  sidCacheFlag,
-		temp:      tempFlag,
-		recursive: recursive,
-		verbose:   verbose,
-		dryRun:    dryRun,
-		extraArgs: fs.Args(),
+		paths:          pathFlags,
+		readPaths:      readPathFlags,
+		exec:           execFlag,
+		mxc:            mxc,
+		mxcSet:         mxcSet,
+		args:           argsFlag,
+		argsSet:        argsSet,
+		cwd:            cwdFlag,
+		stdio:          stdioFlag,
+		integrity:      integrityFlag,
+		label:          labelFlag,
+		sidCache:       sidCacheFlag,
+		temp:           tempFlag,
+		recursive:      recursive,
+		verbose:        verbose,
+		dryRun:         dryRun,
+		shellBanner:    shellBanner,
+		shellBannerSet: shellBannerSet,
+		shellDenials:   shellDenials,
+		extraArgs:      fs.Args(),
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "sbxshell: %v\n", err)
@@ -255,7 +270,7 @@ func realMain(args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 
-	code, err := runSandbox(cfg, stderr)
+	code, err := runSandboxIO(cfg, os.Stdin, stdout, stderr)
 	if err != nil {
 		fmt.Fprintf(stderr, "sbxshell: %v\n", err)
 		if code == 0 {
@@ -280,9 +295,19 @@ type summary struct {
 // written, and the token is built before any user path is touched, so a token
 // failure never leaves a half-relabeled workspace behind.
 func runSandbox(cfg *Config, stderr io.Writer) (int, error) {
+	return runSandboxIO(cfg, os.Stdin, os.Stdout, stderr)
+}
+
+// runSandboxIO is runSandbox with the host-side standard streams made explicit.
+// Only :shell: uses stdin/stdout directly; other backends still inherit or pipe
+// the real process handles as before.
+func runSandboxIO(cfg *Config, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 	if cfg.MXC {
 		// MXC is a different backend, not a layer on the token/ACL one. Branch
 		// before warnings, token work, temp creation or the SID cache.
+		if cfg.Exec == shell.ExecName {
+			return runShellSandbox(cfg, stdin, stdout, stderr)
+		}
 		return runMXCSandbox(cfg, stderr)
 	}
 
