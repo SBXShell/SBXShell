@@ -353,6 +353,16 @@ func TestMXCRequest(t *testing.T) {
 	if !slices.Equal(req.ProcessContainer.Capabilities, []string{"internetClient", "privateNetworkClientServer"}) {
 		t.Errorf("capabilities = %q", req.ProcessContainer.Capabilities)
 	}
+	if req.ProcessContainer.Filesystem == nil {
+		t.Fatal("processContainer.filesystem is missing")
+	}
+	wantEnumerate := dedupeFold([]string{
+		filepath.Clean(filepath.VolumeName(rw) + string(filepath.Separator)),
+		filepath.Clean(filepath.VolumeName(ro) + string(filepath.Separator)),
+	})
+	if !slices.Equal(req.ProcessContainer.Filesystem.EnumeratePaths, wantEnumerate) {
+		t.Errorf("enumeratePaths = %q, want %q", req.ProcessContainer.Filesystem.EnumeratePaths, wantEnumerate)
+	}
 	if strings.Contains(string(data), "base64") {
 		t.Errorf("request unexpectedly contains base64:\n%s", data)
 	}
@@ -360,6 +370,94 @@ func TestMXCRequest(t *testing.T) {
 		if strings.Contains(strings.ToLower(grant), "sbxshell-") {
 			t.Errorf("request contains an sbxshell temp grant %q", grant)
 		}
+	}
+}
+
+func TestMXCEnumeratePaths(t *testing.T) {
+	tests := []struct {
+		name string
+		rw   []string
+		ro   []string
+		want []string
+	}{
+		{
+			name: "one volume",
+			rw:   []string{`C:\work\one`, `C:\work\two`},
+			ro:   []string{`C:\reference`},
+			want: []string{`C:\`},
+		},
+		{
+			name: "multiple volumes",
+			rw:   []string{`C:\work`, `D:\data`},
+			ro:   []string{`E:\reference`},
+			want: []string{`C:\`, `D:\`, `E:\`},
+		},
+		{
+			name: "unc share",
+			rw:   []string{`\\server\share\work`},
+			want: []string{`\\server\share\`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := mxcEnumeratePaths(tt.rw, tt.ro); !slices.Equal(got, tt.want) {
+				t.Errorf("mxcEnumeratePaths() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMXCProbeRequiresEnumerationSupport(t *testing.T) {
+	t.Setenv("SYSTEMROOT", `C:\Windows`)
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Chdir(t.TempDir())
+	cfg, err := buildConfig("", overrides{
+		paths:  []string{t.TempDir()},
+		exec:   "cmd.exe",
+		stdio:  "pipe",
+		mxc:    true,
+		mxcSet: true,
+		dryRun: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tests := []struct {
+		name    string
+		probe   string
+		wantErr string
+	}{
+		{
+			name:    "enumeration unsupported",
+			probe:   `{"tier":"base-container","probes":{"baseContainerSupportsEnumeratePaths":false}}`,
+			wantErr: "does not support ProcessContainer directory enumeration",
+		},
+		{
+			name:    "probe error field",
+			probe:   `{"error":"Windows ProcessContainer requires native PSEC enumeration-only access support for this request","probes":{"baseContainerSupportsEnumeratePaths":true}}`,
+			wantErr: "MXC host rejected the request",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rt := &fakeMXCRuntime{
+				path:    `C:\test\mxc_ffi.dll`,
+				version: "1.3.0",
+				probe:   tt.probe,
+			}
+			var stderr bytes.Buffer
+			code, err := runMXCSandboxWith(cfg, &stderr, rt)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("runMXCSandboxWith() error = %v, want containing %q", err, tt.wantErr)
+			}
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1", code)
+			}
+			if rt.spawned || rt.spawnCalls != 0 {
+				t.Fatalf("probe failure called Spawn %d times", rt.spawnCalls)
+			}
+		})
 	}
 }
 
@@ -762,7 +860,7 @@ func TestMXCDryRunAndSummary(t *testing.T) {
 	rt := &fakeMXCRuntime{
 		path:    `C:\test\mxc_ffi.dll`,
 		version: "1.3.0",
-		probe:   `{"tier":"base-container","needsDaclAugmentation":false,"warnings":["test warning"],"probes":{}}`,
+		probe:   `{"tier":"base-container","needsDaclAugmentation":false,"warnings":["test warning"],"probes":{"baseContainerSupportsEnumeratePaths":true}}`,
 	}
 	var stderr bytes.Buffer
 	code, err := runMXCSandboxWith(cfg, &stderr, rt)
@@ -795,6 +893,7 @@ func TestMXCDryRunAndSummary(t *testing.T) {
 		"hardening : none: no restricted token, DACL, label, sbxshell temp or SID cache",
 		"rw paths  : " + rw,
 		"ro paths  : " + ro,
+		"enumerate : " + strings.Join(mxcEnumeratePaths([]string{rw}, []string{ro}), "; "),
 		"warning   : test warning",
 		"dry run: MXC preflight and host-support probe passed; not launching cmd.exe",
 		"dry run: host support is not a guarantee that MXC will accept every policy detail at spawn time",

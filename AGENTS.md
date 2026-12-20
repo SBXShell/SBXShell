@@ -15,7 +15,11 @@ instead; it does not derive a restricted token or write ACLs/labels. The
 invariants below describe the default ACL backend unless a section says
 otherwise. MXC mode still stays no-CGo and does not shell out; it loads the
 user-supplied DLL in-process. Never bundle MXC or copy its DLL into the
-repository.
+repository. ProcessContainer separates file-content access from directory
+enumeration: sbxshell requests `processContainer.filesystem.enumeratePaths`
+for the volume roots of its grants so `cmd.exe`'s `dir` works. That exposes
+directory names on those volumes, not file contents; do not replace it with
+read grants or drop it without accepting that shell listings fail.
 
 `README.md` is the positioning and architecture overview, `USAGE.md` is the
 user-facing reference (flags, config schema, SID cache, undo, troubleshooting),
@@ -282,9 +286,9 @@ $env:SBXSHELL_E2E = "1"
 - The optional MXC end-to-end tests need a real `mxc_ffi.dll` 1.3.0 in a
   directory named by `SBXSHELL_MXC_DIR`. They build `sbxshell.exe` into
   `t.TempDir()`, copy the DLL beside it, and drive containment, read-only
-  grants, stdin/stdout/stderr streaming, container temp, kill/free, external
-  termination, signal cancellation, open-stdin exit, loopback posture and
-  no-ACL-fallback cases:
+  grants, directory listing, stdin/stdout/stderr streaming, container temp,
+  kill/free, external termination, signal cancellation, open-stdin exit,
+  loopback posture and no-ACL-fallback cases:
 
 ```powershell
 $env:SBXSHELL_MXC_DIR = "C:\path\to\mxc-1.3.0\x64"

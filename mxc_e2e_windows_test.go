@@ -373,6 +373,35 @@ func TestMXCE2EBasicContainment(t *testing.T) {
 		t.Fatalf("inside.txt = %q, want hi", data)
 	}
 
+	// Directory listing inside the read-write grant. MXC separates file
+	// content access from directory enumeration, so the request includes the
+	// volume root in processContainer.filesystem.enumeratePaths.
+	stdout, stderr, code = run("-mxc", "-path", box, "-cwd", box, "-stdio", "pipe",
+		"-exec", "cmd.exe", "-args", `/c dir /b`)
+	if code != 0 {
+		t.Fatalf("directory listing inside the MXC grant failed (exit %d)\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "inside.txt") {
+		t.Fatalf("directory listing did not contain inside.txt\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+
+	// A listing from a descendant directory also works with the grant root.
+	nested := filepath.Join(box, "nested")
+	if err := os.Mkdir(nested, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "deep.txt"), []byte("DEEP"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, code = run("-mxc", "-path", box, "-cwd", nested, "-stdio", "pipe",
+		"-exec", "cmd.exe", "-args", `/c dir /b`)
+	if code != 0 {
+		t.Fatalf("directory listing from a nested MXC cwd failed (exit %d)\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "deep.txt") {
+		t.Fatalf("nested directory listing did not contain deep.txt\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+
 	// Write outside the grants.
 	outsideWrite := filepath.Join(outside, "created.txt")
 	stdout, stderr, code = run("-mxc", "-path", box, "-cwd", box, "-stdio", "pipe",
@@ -392,6 +421,17 @@ func TestMXCE2EBasicContainment(t *testing.T) {
 	}
 	if !strings.Contains(stdout, "RO_CONTENT") {
 		t.Fatalf("read inside output did not contain RO_CONTENT\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
+	}
+
+	// Directory enumeration of a read-only grant also works with the volume
+	// root requested in enumeratePaths.
+	stdout, stderr, code = run("-mxc", "-path", box, "-readpath", ro, "-cwd", box, "-stdio", "pipe",
+		"-exec", "cmd.exe", "-args", `/c dir /b "`+ro+`"`)
+	if code != 0 {
+		t.Fatalf("directory listing inside the MXC read-only grant failed (exit %d)\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	}
+	if !strings.Contains(stdout, "inside.txt") {
+		t.Fatalf("read-only directory listing did not contain inside.txt\nstdout:\n%s\nstderr:\n%s", stdout, stderr)
 	}
 
 	// Read outside the grants.

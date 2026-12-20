@@ -203,6 +203,15 @@ become read-write grants and repeatable `-readpath` entries (or `read_paths` in
 the config) are read-only grants. MXC adds its own baseline for Windows system
 locations and its container profile.
 
+MXC separates file-content grants from directory enumeration. `cmd.exe`'s
+`dir` opens the volume root for volume metadata even for a relative listing, so
+the request adds `processContainer.filesystem.enumeratePaths` for the volume
+root of every grant. That enumeration-only grant exposes directory names
+across those volumes, but file contents outside `-path`/`-readpath` remain
+unreadable. The summary prints those roots on an `enumerate` line. A host that
+cannot enforce `enumeratePaths` fails the host-support probe rather than
+running a shell whose directory listings silently fail.
+
 MXC mode creates **no restricted token, DACL, ACE, integrity label, sbxshell
 private temp directory, SID cache or restore state**. The ACL-specific settings
 are rejected instead of being silently ignored: a non-`none` label, a token

@@ -145,6 +145,27 @@ func mxcCwdAllowed(cwd string, rw, ro []string) bool {
 	return false
 }
 
+// mxcEnumeratePaths returns the volume roots of the requested grants. MXC
+// ProcessContainer separates file-content access from directory enumeration:
+// readwritePaths/readonlyPaths allow content access but not FindFirstFile-style
+// listings. cmd.exe opens the volume root for directory metadata even for a
+// relative listing, so fs_enumerate at the root is the minimum that makes dir
+// work. A root enumeration grant applies to descendants, so it exposes
+// directory names across that volume; it does not grant file-content access.
+func mxcEnumeratePaths(rw, ro []string) []string {
+	roots := make([]string, 0, len(rw)+len(ro))
+	for _, paths := range [][]string{rw, ro} {
+		for _, p := range paths {
+			vol := filepath.VolumeName(p)
+			if vol == "" {
+				continue
+			}
+			roots = append(roots, filepath.Clean(vol+string(filepath.Separator)))
+		}
+	}
+	return dedupeFold(roots)
+}
+
 func envValue(env []string, name string) (string, bool) {
 	for _, entry := range env {
 		if strings.EqualFold(envKey(entry), name) {
@@ -223,7 +244,12 @@ type mxcUI struct {
 }
 
 type mxcProcessContainer struct {
-	Capabilities []string `json:"capabilities"`
+	Capabilities []string                       `json:"capabilities"`
+	Filesystem   *mxcProcessContainerFilesystem `json:"filesystem,omitempty"`
+}
+
+type mxcProcessContainerFilesystem struct {
+	EnumeratePaths []string `json:"enumeratePaths,omitempty"`
 }
 
 func buildMXCRequest(cfg *Config) ([]byte, error) {
@@ -253,6 +279,12 @@ func buildMXCRequestWithEnv(cfg *Config, env []string) ([]byte, error) {
 	}
 	if !mxcCwdAllowed(cfg.Cwd, cfg.Paths, cfg.ReadPaths) {
 		return nil, usagef("MXC cwd %q is not inside a read-write or read-only grant", cfg.Cwd)
+	}
+	enumeratePaths := mxcEnumeratePaths(cfg.Paths, cfg.ReadPaths)
+	for _, p := range enumeratePaths {
+		if err := checkMXCRequestPath("enumerate", p); err != nil {
+			return nil, err
+		}
 	}
 
 	req := mxcRequest{
@@ -284,6 +316,9 @@ func buildMXCRequestWithEnv(cfg *Config, env []string) ([]byte, error) {
 		},
 		ProcessContainer: mxcProcessContainer{
 			Capabilities: []string{"internetClient", "privateNetworkClientServer"},
+			Filesystem: &mxcProcessContainerFilesystem{
+				EnumeratePaths: enumeratePaths,
+			},
 		},
 	}
 	data, err := json.Marshal(&req)
@@ -322,6 +357,10 @@ func mxcCommandLine(program string, args []string) string {
 type mxcProbeInfo struct {
 	Tier     string   `json:"tier"`
 	Warnings []string `json:"warnings"`
+	Error    string   `json:"error"`
+	Probes   struct {
+		BaseContainerSupportsEnumeratePaths bool `json:"baseContainerSupportsEnumeratePaths"`
+	} `json:"probes"`
 }
 
 func parseMXCProbe(data string) (mxcProbeInfo, error) {
@@ -331,6 +370,9 @@ func parseMXCProbe(data string) (mxcProbeInfo, error) {
 	var info mxcProbeInfo
 	if err := json.Unmarshal([]byte(data), &info); err != nil {
 		return mxcProbeInfo{}, fmt.Errorf("parse MXC probe result: %w", err)
+	}
+	if strings.TrimSpace(info.Error) != "" {
+		return mxcProbeInfo{}, fmt.Errorf("MXC host rejected the request: %s", info.Error)
 	}
 	return info, nil
 }
@@ -359,6 +401,7 @@ func printMXCSummary(w io.Writer, cfg *Config, sum mxcSummary) {
 	fmt.Fprintln(w, "  hardening : none: no restricted token, DACL, label, sbxshell temp or SID cache")
 	fmt.Fprintf(w, "  rw paths  : %s\n", mxcPathList(cfg.Paths))
 	fmt.Fprintf(w, "  ro paths  : %s\n", mxcPathList(cfg.ReadPaths))
+	fmt.Fprintf(w, "  enumerate : %s\n", mxcPathList(mxcEnumeratePaths(cfg.Paths, cfg.ReadPaths)))
 	for _, warning := range sum.warnings {
 		fmt.Fprintf(w, "  warning   : %s\n", warning)
 	}
@@ -393,6 +436,9 @@ func runMXCSandboxWith(cfg *Config, stderr io.Writer, rt mxcRuntime) (int, error
 	probe, err := parseMXCProbe(probeJSON)
 	if err != nil {
 		return 1, err
+	}
+	if !probe.Probes.BaseContainerSupportsEnumeratePaths {
+		return 1, fmt.Errorf("MXC host does not support ProcessContainer directory enumeration (fs_enumerate), which processContainer.filesystem.enumeratePaths requires")
 	}
 	printMXCSummary(stderr, cfg, mxcSummary{
 		dllPath:  rt.Path(),

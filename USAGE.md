@@ -250,6 +250,19 @@ required functions. A missing or invalid DLL, missing export, unsupported host,
 or any MXC failure is fatal: there is no fallback to the ACL backend. The user
 supplies the DLL under its own license, and sbxshell does not bundle it.
 
+### Directory listing
+
+ProcessContainer separates file-content access from directory enumeration.
+The request adds `processContainer.filesystem.enumeratePaths` for the volume
+root of every read-write and read-only grant. This is what lets `cmd.exe`'s
+`dir` work: cmd opens the volume root for volume metadata even for a relative
+listing. The enumeration grant exposes directory names across those volumes,
+but it does not grant file reads or writes outside `-path`/`-readpath`. The
+summary prints the roots on an `enumerate` line. The field requires a Windows
+BaseContainer host with PSEC 1.1 `fs_enumerate` support; a host that cannot
+enforce it fails the host-support probe rather than running a shell whose
+directory listings silently fail.
+
 ### What MXC mode does not do
 
 MXC mode creates no restricted token, DACL, ACE, integrity label, sbxshell
@@ -281,15 +294,16 @@ directory, is writable without an explicit `-path` grant; MXC creates and
 removes it, and sbxshell does not create, label or clean it. The host's original
 temp and local-app-data directories are not visible inside the container unless
 they are named as grants. `-dry-run` and the summary show the explicit grants
-only.
+plus the derived enumerate roots.
 
 ### Request, network and UI posture
 
 The request uses schema `1.0.0` with `containment: "processcontainer"`,
 `destroyOnExit: true`, `preservePolicy: false`, an explicit cwd, the effective
-child environment with `inheritDefaultEnv: false`, no timeout, and exactly the
-read-write and read-only grants as `filesystem` paths. There is no sbxshell temp
-grant and no `deniedPaths`.
+child environment with `inheritDefaultEnv: false`, no timeout, the read-write
+and read-only grants as `filesystem` paths, and their volume roots in
+`processContainer.filesystem.enumeratePaths`. There is no sbxshell temp grant
+and no `deniedPaths`.
 
 Network egress, ingress and host loopback are requested as `allow`; UI
 restrictions are disabled, clipboard is `all`, injection is enabled, and the
@@ -328,6 +342,7 @@ sbxshell 0.2.0
   hardening : none: no restricted token, DACL, label, sbxshell temp or SID cache
   rw paths  : D:\work
   ro paths  : none
+  enumerate : D:\
 ```
 
 ## The SID cache
@@ -503,6 +518,16 @@ version (`1.3.0`), the architecture (amd64 or arm64 to match sbxshell), the
 prints the resolved path and version without spawning. MXC mode has no ACL
 fallback: a missing or invalid DLL is fatal, and no MXC binary is shipped with
 sbxshell.
+
+### MXC: `dir` says access is denied
+
+MXC ProcessContainer does not derive directory-enumeration access from
+`-path` or `-readpath`; those grant file reads and writes. sbxshell adds the
+volume root of each grant to `processContainer.filesystem.enumeratePaths` so
+`cmd.exe` can read the volume metadata a listing needs. If directory listings
+still fail, confirm the host supports `fs_enumerate` and use `-dry-run` to see
+the enumerate roots. Directory names on those volumes are visible; file
+content outside the grants remains denied.
 
 ### `MXC mode cannot inherit the console`
 
